@@ -1,12 +1,12 @@
 //! # reedline `\|/`
 //! # A readline replacement written in Rust
 //!
-//! Reedline is a project to create a line editor (like bash's `readline` or
-//! zsh's `zle`) that supports many of the modern conveniences of CLIs,
-//! including syntax highlighting, completions, multiline support, Unicode
-//! support, and more.  It is currently primarily developed as the interactive
-//! editor for [nushell](https://github.com/nushell/nushell) (starting with
-//! `v0.60`) striving to provide a pleasant interactive experience.
+//! Reedline is a line editor in the tradition of bash's `readline` and zsh's
+//! `zle`, built for what people expect from a modern shell: syntax
+//! highlighting, completions, interactive menus, history hints, multiline
+//! editing and more.  It is currently primarily developed as the interactive
+//! editor for [nushell](https://github.com/nushell/nushell), striving to
+//! provide a pleasant interactive experience.
 //!
 //! ## Basic example
 //!
@@ -24,7 +24,7 @@
 //!         Ok(Signal::Success(buffer)) => {
 //!             println!("We processed: {}", buffer);
 //!         }
-//!         Ok(Signal::CtrlD) | Ok(Signal::CtrlC) => {
+//!         Ok(Signal::CtrlD) | Ok(Signal::CtrlC(_)) => {
 //!             println!("\nAborted!");
 //!             break;
 //!         }
@@ -166,13 +166,38 @@
 //! // Create a reedline object with custom edit mode
 //! // This can define a keybinding setting or enable vi-emulation
 //! use reedline::{
-//!     default_vi_insert_keybindings, default_vi_normal_keybindings, EditMode, Reedline, Vi,
+//!     default_vi_insert_keybindings, default_vi_normal_keybindings,
+//!     default_vi_visual_keybindings, EditMode, Reedline, Vi,
 //! };
 //!
 //! let mut line_editor = Reedline::create().with_edit_mode(Box::new(Vi::new(
 //!     default_vi_insert_keybindings(),
 //!     default_vi_normal_keybindings(),
+//!     default_vi_visual_keybindings(),
 //! )));
+//! ```
+//!
+//! ## Switch between edit modes at runtime
+//!
+//! Register every machine a keybinding may name; the one passed to
+//! `with_edit_mode` starts active, and a `SwitchMode` event activates another.
+//!
+//! ```rust
+//! use reedline::{
+//!     default_emacs_keybindings, Emacs, Helix, KeyCode, KeyModifiers, PromptEditMode,
+//!     PromptHelixMode, Reedline, ReedlineEvent,
+//! };
+//!
+//! let mut emacs = default_emacs_keybindings();
+//! emacs.add_binding(
+//!     KeyModifiers::CONTROL,
+//!     KeyCode::Char('h'),
+//!     ReedlineEvent::SwitchMode(PromptEditMode::Helix(PromptHelixMode::Normal)),
+//! );
+//!
+//! let mut line_editor = Reedline::create()
+//!     .with_edit_mode(Box::new(Emacs::new(emacs)))
+//!     .with_additional_edit_mode(Box::new(Helix::default()));
 //! ```
 //!
 //! ## Enable mouse click-to-cursor
@@ -205,42 +230,25 @@
 //!
 //! ## Crate features
 //!
-//! - `clipboard`: Enable support to use the `SystemClipboard`. Enabling this feature will return a `SystemClipboard` instead of a local clipboard when calling `get_default_clipboard()`.
-//! - `bashisms`: Enable support for special text sequences that recall components from the history. e.g. `!!` and `!$`. For use in shells like `bash` or [`nushell`](https://nushell.sh).
-//! - `sqlite`: Provides the `SqliteBackedHistory` to store richer information in the history. Statically links the required sqlite version.
-//! - `sqlite-dynlib`: Alternative to the feature `sqlite`. Will not statically link. Requires `sqlite >= 3.38` to link dynamically!
-//! - `external_printer`: **Experimental:** `ExternalPrinter` to print lines from concurrently running threads; each thread gets its own thread-safe sender via `ExternalPrinter::sender()`.
+//! All features are off by default.
 //!
-//! ## Are we prompt yet? (Development status)
+//! - `system_clipboard`: cut, copy and paste to the system clipboard, beside reedline's own cut buffer.
+//! - `bashisms`: history expansion such as `!!`, `!$`, `!n` by item ID, and `!-n` relative to the latest entry.
+//! - `sqlite`: adds `SqliteBackedHistory`, which stores richer information about each entry. Statically links SQLite.
+//! - `sqlite-dynlib`: the same, linked dynamically. Requires `sqlite >= 3.45.3`.
+//! - `libc`: makes crossterm use `libc` instead of `rustix` for its terminal calls.
 //!
-//! Reedline has now all the basic features to become the primary line editor for [nushell](https://github.com/nushell/nushell
-//! )
+//! ## Community and roadmap
 //!
-//! - General editing functionality, that should feel familiar coming from other shells (e.g. bash, fish, zsh).
-//! - Configurable keybindings (emacs-style bindings and basic vi-style).
-//! - Configurable prompt
-//! - Content-aware syntax highlighting.
-//! - Autocompletion (With graphical selection menu or simple cycling inline).
-//! - History with interactive search options (optionally persists to file, can support multiple sessions accessing the same file)
-//! - Fish-style history autosuggestion hints
-//! - Undo support.
-//! - Clipboard integration
-//! - Line completeness validation for seamless entry of multiline command sequences.
+//! Come talk to us in the `#reedline` channel of the [Nushell Discord](https://discord.gg/NtAbbGn).
 //!
-//! ### Areas for future improvements
+//! Where reedline is heading is tracked in the roadmap issues:
 //!
-//! - [ ] Support for Unicode beyond simple left-to-right scripts
-//! - [ ] Easier keybinding configuration
-//! - [ ] Support for more advanced vi commands
-//! - [ ] Visual selection
-//! - [ ] Smooth experience if completion or prompt content takes long to compute
-//! - [ ] Support for a concurrent output stream from background tasks to be displayed, while the input prompt is active. ("Full duplex" mode)
+//! - [Prompt, history, hints and the API](https://github.com/nushell/reedline/issues/1284)
+//! - [Edit modes: emacs, vi and helix](https://github.com/nushell/reedline/issues/1221)
+//! - [Completion menu: actions, insertion and display](https://github.com/nushell/reedline/issues/1283)
 //!
-//! For more ideas check out the [feature discussion](https://github.com/nushell/reedline/issues/63) or hop on the `#reedline` channel of the [nushell discord](https://discordapp.com/invite/NtAbbGn).
-//!
-//! ### Alternatives
-//!
-//! For currently more mature Rust line editing check out:
+//! ## Alternatives
 //!
 //! - [rustyline](https://crates.io/crates/rustyline)
 //!
@@ -255,16 +263,25 @@ pub use auto_pairs::{AutoPairAction, AutoPairContext, AutoPairs};
 
 mod enums;
 pub use enums::{
-    Direction, EditCommand, EditCommandDiscriminants, FindStop, Granularity, MotionTarget,
-    MouseButton, ReedlineEvent, ReedlineEventDiscriminants, ReedlineRawEvent, Signal, TextObject,
-    TextObjectScope, TextObjectType, UndoBehavior, WordEdge, WordKind,
+    Direction, EditCommand, EditCommandDiscriminants, EventStatus, FindStop, Granularity,
+    MotionTarget, MouseButton, ReedlineEvent, ReedlineEventDiscriminants, ReedlineRawEvent, Signal,
+    TextObject, TextObjectBracket, TextObjectQuote, TextObjectScope, TextObjectType, UndoBehavior,
+    WordEdge, WordKind,
 };
 
 mod painting;
-pub use painting::{Painter, StyledText};
+pub use painting::{Painter, StyledText, TerminalTakenSignal};
 
 mod engine;
-pub use engine::{MouseClickMode, Reedline};
+pub use engine::{EditorCommand, MouseClickMode, Reedline, RepaintSignal};
+
+#[cfg(feature = "system_clipboard")]
+mod paste_interceptor;
+#[cfg(feature = "system_clipboard")]
+pub use paste_interceptor::{PasteAction, PasteInterceptor};
+
+mod paste_burst_hook;
+pub use paste_burst_hook::PasteBurstHook;
 
 mod result;
 pub use result::{ReedlineError, ReedlineErrorVariants, Result};
@@ -274,8 +291,8 @@ mod history;
 pub use history::SqliteBackedHistory;
 pub use history::{
     CommandLineSearch, FileBackedHistory, History, HistoryItem, HistoryItemExtraInfo,
-    HistoryItemId, HistoryNavigationQuery, HistorySessionId, IgnoreAllExtraInfo, JsonFilterValue,
-    SearchDirection, SearchFilter, SearchQuery, HISTORY_SIZE,
+    HistoryItemId, HistoryNavigationQuery, HistorySessionId, HistoryTimestamp, IgnoreAllExtraInfo,
+    JsonFilterValue, SearchDirection, SearchFilter, SearchQuery, HISTORY_SIZE,
 };
 
 mod prompt;
@@ -291,7 +308,7 @@ pub use prompt::{
 mod edit_mode;
 pub use edit_mode::{
     default_emacs_keybindings, default_vi_insert_keybindings, default_vi_normal_keybindings,
-    CursorConfig, EditMode, Emacs, Keybindings, Vi,
+    default_vi_visual_keybindings, CursorConfig, EditMode, Emacs, Keybindings, Vi,
 };
 pub use edit_mode::{
     default_helix_insert_keybindings, default_helix_normal_keybindings,
@@ -314,11 +331,14 @@ pub use hinter::{DefaultHinter, Hinter};
 mod validator;
 pub use validator::{DefaultValidator, ValidationResult, Validator};
 
+mod status_line;
+pub use status_line::StatusLine;
+
 mod menu;
 pub use menu::{
     menu_functions, ColumnarMenu, DescriptionMenu, DescriptionMode, DescriptionPosition, IdeMenu,
-    InputMode, ListMenu, Menu, MenuBuilder, MenuEvent, MenuTextStyle, OutputMode, ReedlineMenu,
-    TraversalDirection,
+    InputMode, ListMenu, Menu, MenuBuilder, MenuEvent, MenuPlacement, MenuSettings, MenuTextStyle,
+    OutputMode, ReedlineMenu, TraversalDirection,
 };
 
 mod terminal_extensions;
@@ -336,6 +356,5 @@ pub use utils::{
 
 // Reexport the key types to be independent from an explicit crossterm dependency.
 pub use crossterm::event::{KeyCode, KeyModifiers};
-#[cfg(feature = "external_printer")]
-pub use external_printer::ExternalPrinter;
+pub use external_printer::{ExternalOutput, ExternalPrinter};
 pub use nu_ansi_term::Color;

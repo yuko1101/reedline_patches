@@ -3,11 +3,10 @@ mod motion;
 mod parser;
 mod vi_keybindings;
 
-use std::str::FromStr;
-
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
-use strum::EnumString;
-pub use vi_keybindings::{default_vi_insert_keybindings, default_vi_normal_keybindings};
+pub use vi_keybindings::{
+    default_vi_insert_keybindings, default_vi_normal_keybindings, default_vi_visual_keybindings,
+};
 
 use super::{is_meta_char, is_plain_char, is_text_char, parse_non_key_event, EditMode};
 use crate::{
@@ -16,12 +15,21 @@ use crate::{
     Direction, MotionTarget, PromptEditMode, PromptViMode,
 };
 
-#[derive(Debug, PartialEq, Eq, Clone, Copy, EnumString)]
-#[strum(serialize_all = "lowercase", ascii_case_insensitive)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum ViMode {
     Normal,
     Insert,
     Visual,
+}
+
+impl From<PromptViMode> for ViMode {
+    fn from(mode: PromptViMode) -> Self {
+        match mode {
+            PromptViMode::Normal => ViMode::Normal,
+            PromptViMode::Insert => ViMode::Insert,
+            PromptViMode::Visual => ViMode::Visual,
+        }
+    }
 }
 
 /// This parses incoming input `Event`s like a Vi-Style editor
@@ -35,32 +43,58 @@ pub struct Vi {
     cache: Vec<char>,
     insert_keybindings: Keybindings,
     normal_keybindings: Keybindings,
+    visual_keybindings: Keybindings,
     mode: ViMode,
     previous: Option<ReedlineEvent>,
     // last f, F, t, T motion for ; and ,
     last_char_search: Option<MotionTarget>,
+    // Whether a menu was open as this batch of input arrived, see
+    // `EditMode::set_menu_open`
+    menu_open: bool,
 }
 
 impl Default for Vi {
     fn default() -> Self {
-        Vi {
-            insert_keybindings: default_vi_insert_keybindings(),
-            normal_keybindings: default_vi_normal_keybindings(),
-            cache: Vec::new(),
-            mode: ViMode::Insert,
-            previous: None,
-            last_char_search: None,
-        }
+        Self::new(
+            default_vi_insert_keybindings(),
+            default_vi_normal_keybindings(),
+            default_vi_visual_keybindings(),
+        )
     }
 }
 
 impl Vi {
-    /// Creates Vi editor using defined keybindings
-    pub fn new(insert_keybindings: Keybindings, normal_keybindings: Keybindings) -> Self {
+    /// Creates Vi editor using defined keybindings, one table per mode, in the
+    /// order insert, normal, visual.
+    ///
+    /// Visual reads only its own table, so a binding meant for both goes into
+    /// both. [`default_vi_visual_keybindings`] is the normal table with its
+    /// navigation keys rebound to extend the selection, so build a custom
+    /// visual table on top of it rather than on the normal one.
+    pub fn new(
+        insert_keybindings: Keybindings,
+        normal_keybindings: Keybindings,
+        visual_keybindings: Keybindings,
+    ) -> Self {
+        // Every field is spelled out, since `Default` is built through here.
         Self {
             insert_keybindings,
             normal_keybindings,
-            ..Default::default()
+            visual_keybindings,
+            cache: Vec::new(),
+            mode: ViMode::Insert,
+            previous: None,
+            last_char_search: None,
+            menu_open: false,
+        }
+    }
+
+    /// The keybinding table for the mode the machine is in.
+    fn keybindings(&self) -> &Keybindings {
+        match self.mode {
+            ViMode::Normal => &self.normal_keybindings,
+            ViMode::Insert => &self.insert_keybindings,
+            ViMode::Visual => &self.visual_keybindings,
         }
     }
 }
@@ -87,16 +121,34 @@ impl EditMode for Vi {
 
     fn handle_mode_specific_event(&mut self, event: ReedlineEvent) -> EventStatus {
         match event {
-            ReedlineEvent::ViChangeMode(mode_str) => match ViMode::from_str(&mode_str) {
-                Ok(mode) => {
-                    self.cache.clear();
-                    self.mode = mode;
-                    EventStatus::Handled
-                }
-                Err(_) => EventStatus::Inapplicable,
-            },
+            ReedlineEvent::SwitchMode(PromptEditMode::Vi(target)) => {
+                // Abandon a half-typed sequence (`3f`), or the next key would
+                // be parsed as its argument in the new mode.
+                self.cache.clear();
+                self.mode = ViMode::from(target);
+                EventStatus::Handled
+            }
             _ => EventStatus::Inapplicable,
         }
+    }
+
+    fn set_menu_open(&mut self, open: bool) {
+        self.menu_open = open;
+    }
+}
+
+/// Append `ReedlineEvent::Repaint` unless the event already ends with one,
+/// flattening into an existing `Multiple` rather than nesting it.
+fn with_trailing_repaint(event: ReedlineEvent) -> ReedlineEvent {
+    match event {
+        ReedlineEvent::Repaint => event,
+        ReedlineEvent::Multiple(mut events) => {
+            if events.last() != Some(&ReedlineEvent::Repaint) {
+                events.push(ReedlineEvent::Repaint);
+            }
+            ReedlineEvent::Multiple(events)
+        }
+        event => ReedlineEvent::Multiple(vec![event, ReedlineEvent::Repaint]),
     }
 }
 
@@ -125,9 +177,7 @@ impl Vi {
             (ViMode::Normal | ViMode::Visual, modifier, KeyCode::Char(c)) => {
                 let c = c.to_ascii_lowercase();
 
-                let binding = self
-                    .normal_keybindings
-                    .find_binding(modifiers, KeyCode::Char(c));
+                let binding = self.keybindings().find_binding(modifiers, KeyCode::Char(c));
                 let is_typeable = is_plain_char(modifier);
 
                 // A pending multi-key motion (e.g. `f<char>`) must be completed
@@ -147,11 +197,26 @@ impl Vi {
                         ReedlineEvent::None
                     } else if res.is_complete(self.mode) {
                         let event = res.to_reedline_event(self);
-                        if let Some(mode) = res.changes_mode(self.mode) {
-                            self.mode = mode;
-                        }
+                        let previous_mode = self.mode;
+                        let mode_changed = match res.changes_mode(previous_mode) {
+                            Some(mode) => {
+                                self.mode = mode;
+                                mode != previous_mode
+                            }
+                            None => false,
+                        };
                         self.cache.clear();
-                        event
+                        // A mode change must repaint even when the edit is a
+                        // no-op (e.g. `a` at line end), mirroring helix's
+                        // `Multiple([event, Repaint])` on a mode switch.
+                        // `changes_mode` can also report the current mode
+                        // (`dw`/`yy` report `Normal` from `Normal`), so only
+                        // an actual change gains the trailing `Repaint`.
+                        if mode_changed {
+                            with_trailing_repaint(event)
+                        } else {
+                            event
+                        }
                     } else {
                         ReedlineEvent::None
                     }
@@ -175,7 +240,7 @@ impl Vi {
                     _ => c.to_ascii_lowercase(),
                 };
 
-                self.insert_keybindings
+                self.keybindings()
                     .find_binding(modifier, KeyCode::Char(c))
                     .unwrap_or_else(|| {
                         if is_text_char(modifier) {
@@ -191,31 +256,47 @@ impl Vi {
                         }
                     })
             }
+            // Over an open menu, insert's `Esc` closes it and stays in insert
+            // (#767). The parser decides this, not an event the engine runs
+            // later, since the keys after `Esc` in one batch are parsed before
+            // any event runs and have to be read in the mode `Esc` left.
+            (ViMode::Insert, KeyModifiers::NONE, KeyCode::Esc) if self.menu_open => {
+                self.cache.clear();
+                ReedlineEvent::Multiple(vec![ReedlineEvent::MenuCancel, ReedlineEvent::Repaint])
+            }
             (_, KeyModifiers::NONE, KeyCode::Esc) => ReedlineEvent::Multiple(self.escape()),
-            (ViMode::Normal | ViMode::Visual, _, _) => self
-                .normal_keybindings
-                .find_binding(modifiers, code)
-                .unwrap_or_else(|| {
-                    // Default Enter behavior when no custom binding
-                    if modifiers == KeyModifiers::NONE && code == KeyCode::Enter {
-                        self.mode = ViMode::Insert;
-                        // The normal/visual block caret rests *on* a grapheme;
-                        // submitting (or inserting a newline on incomplete input)
-                        // acts past it. Release the caret forward like `a`/append
-                        // — under the now-`Between` policy — so the trailing edit
-                        // (abbreviation expansion or the newline) lands at the line
-                        // end, not one grapheme short, which otherwise split the
-                        // last word and dropped submit-time abbreviation expansion.
-                        ReedlineEvent::Multiple(vec![
-                            ReedlineEvent::Edit(vec![EditCommand::MoveRight { select: false }]),
-                            ReedlineEvent::Enter,
-                        ])
-                    } else {
-                        ReedlineEvent::None
+            (ViMode::Normal | ViMode::Visual, _, _) => {
+                match self.keybindings().find_binding(modifiers, code) {
+                    // A key the sequence has no use for: the binding fires and
+                    // abandons what was half typed, as a `SwitchMode` does, so
+                    // the next character is not read as a stale argument.
+                    Some(event) => {
+                        self.cache.clear();
+                        event
                     }
-                }),
+                    None => {
+                        // Default Enter behavior when no custom binding
+                        if modifiers == KeyModifiers::NONE && code == KeyCode::Enter {
+                            self.mode = ViMode::Insert;
+                            // The normal/visual block caret rests *on* a grapheme;
+                            // submitting (or inserting a newline on incomplete input)
+                            // acts past it. Release the caret forward like `a`/append
+                            // — under the now-`Between` policy — so the trailing edit
+                            // (abbreviation expansion or the newline) lands at the line
+                            // end, not one grapheme short, which otherwise split the
+                            // last word and dropped submit-time abbreviation expansion.
+                            ReedlineEvent::Multiple(vec![
+                                ReedlineEvent::Edit(vec![EditCommand::MoveRight { select: false }]),
+                                ReedlineEvent::Enter,
+                            ])
+                        } else {
+                            ReedlineEvent::None
+                        }
+                    }
+                }
+            }
             (ViMode::Insert, _, _) => self
-                .insert_keybindings
+                .keybindings()
                 .find_binding(modifiers, code)
                 .unwrap_or_else(|| {
                     // Default Enter behavior when no custom binding
@@ -264,11 +345,8 @@ impl Vi {
         // Both mode arms look bindings up by the lowercased char, Shift
         // riding in the modifiers; match that so a user's `Alt-Shift-x`
         // binding is found the same way `Shift-x` is.
-        let table = match self.mode {
-            ViMode::Insert => &self.insert_keybindings,
-            ViMode::Normal | ViMode::Visual => &self.normal_keybindings,
-        };
-        if table
+        if self
+            .keybindings()
             .find_binding(modifiers, KeyCode::Char(c.to_ascii_lowercase()))
             .is_some()
         {
@@ -303,10 +381,7 @@ mod test {
         // `Vi::default()` starts in insert, so this also covers the
         // leaving-insert cursor step-back.
         let mut vi = Vi::default();
-        let esc =
-            ReedlineRawEvent::try_from(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)))
-                .unwrap();
-        let result = vi.parse_event(esc);
+        let result = vi.parse_event(key(KeyCode::Esc, KeyModifiers::NONE));
 
         assert_eq!(
             result,
@@ -319,6 +394,20 @@ mod test {
             ])
         );
         assert!(matches!(vi.mode, ViMode::Normal));
+    }
+
+    #[test]
+    fn esc_in_insert_over_a_menu_cancels_it_and_stays_in_insert() {
+        let mut vi = Vi::default();
+        vi.set_menu_open(true);
+
+        let result = vi.parse_event(key(KeyCode::Esc, KeyModifiers::NONE));
+
+        assert_eq!(
+            result,
+            ReedlineEvent::Multiple(vec![ReedlineEvent::MenuCancel, ReedlineEvent::Repaint])
+        );
+        assert!(matches!(vi.mode, ViMode::Insert));
     }
 
     #[test]
@@ -338,14 +427,19 @@ mod test {
         assert!(matches!(vi.mode, ViMode::Normal));
     }
 
-    /// What `code` with `modifiers` does in a fresh normal-mode `Vi`, for
-    /// comparing against the tail of a meta-prefixed dispatch.
-    fn in_normal(code: KeyCode, modifiers: KeyModifiers) -> ReedlineEvent {
+    /// What `code` with `modifiers` does in a fresh `Vi` sitting in `mode`.
+    fn in_mode(mode: ViMode, code: KeyCode, modifiers: KeyModifiers) -> ReedlineEvent {
         let mut vi = Vi {
-            mode: ViMode::Normal,
+            mode,
             ..Default::default()
         };
         vi.parse_event(key(code, modifiers))
+    }
+
+    /// [`in_mode`] for normal, for comparing against the tail of a
+    /// meta-prefixed dispatch.
+    fn in_normal(code: KeyCode, modifiers: KeyModifiers) -> ReedlineEvent {
+        in_mode(ViMode::Normal, code, modifiers)
     }
 
     #[test]
@@ -468,6 +562,35 @@ mod test {
 
         assert_eq!(result, ReedlineEvent::ClearScreen);
         assert!(matches!(vi.mode, ViMode::Insert));
+    }
+
+    #[test]
+    fn the_alt_chord_opt_out_reads_the_visual_table() {
+        // Visual owns a table now, so its per-key opt-out lives there rather
+        // than in normal's, which is where it would have gone when the two
+        // shared one table.
+        let mut visual = default_vi_visual_keybindings();
+        visual.add_binding(
+            KeyModifiers::ALT,
+            KeyCode::Char('j'),
+            ReedlineEvent::ClearScreen,
+        );
+        let mut vi = Vi {
+            mode: ViMode::Visual,
+            ..Vi::new(
+                default_vi_insert_keybindings(),
+                default_vi_normal_keybindings(),
+                visual,
+            )
+        };
+
+        let result = vi.parse_event(key(KeyCode::Char('j'), KeyModifiers::ALT));
+
+        assert_eq!(result, ReedlineEvent::ClearScreen);
+        assert!(
+            matches!(vi.mode, ViMode::Visual),
+            "the binding wins, so nothing escapes to normal"
+        );
     }
 
     #[test]
@@ -814,6 +937,30 @@ mod test {
         );
     }
 
+    /// `"` and `+` are shifted keys on most layouts, so the prefix has to
+    /// survive the shift handling of `dispatch_key` on its way to the parser.
+    #[cfg(feature = "system_clipboard")]
+    #[test]
+    fn shifted_register_prefix_reaches_the_system_clipboard() {
+        let mut vi = Vi {
+            mode: ViMode::Normal,
+            ..Default::default()
+        };
+        for c in ['"', '+'] {
+            let pending = vi.parse_event(key(KeyCode::Char(c), KeyModifiers::SHIFT));
+            assert_eq!(pending, ReedlineEvent::None);
+        }
+        assert_eq!(vi.cache, vec!['"', '+']);
+
+        assert_eq!(
+            vi.parse_event(key(KeyCode::Char('p'), KeyModifiers::NONE)),
+            ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![
+                EditCommand::OnSystemClipboard(Box::new(EditCommand::PasteCutBufferAfter)),
+            ])]),
+        );
+        assert!(vi.cache.is_empty());
+    }
+
     #[test]
     fn d_in_visual_emits_cut_selection_and_returns_to_normal() {
         let mut vi = Vi {
@@ -824,9 +971,13 @@ mod test {
 
         assert_eq!(
             result,
-            ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::CutSelection {
-                granularity: Granularity::CharWise
-            }])]),
+            ReedlineEvent::Multiple(vec![
+                ReedlineEvent::Edit(vec![EditCommand::CutSelection {
+                    granularity: Granularity::CharWise
+                }]),
+                // Leaving Visual for Normal is an actual mode change.
+                ReedlineEvent::Repaint,
+            ]),
         );
         assert!(matches!(vi.mode, ViMode::Normal));
     }
@@ -913,6 +1064,129 @@ mod test {
         };
         let _ = vi.parse_event(key(KeyCode::Char('i'), KeyModifiers::NONE));
         assert!(matches!(vi.mode, ViMode::Insert));
+    }
+
+    /// Entering Insert from Normal repaints at the dispatch layer, even
+    /// though the parser/command layer now emits only the cursor move.
+    #[rstest]
+    #[case::append('a', KeyModifiers::NONE, EditCommand::MoveRight { select: false })]
+    #[case::append_to_end('a', KeyModifiers::SHIFT, EditCommand::MoveToLineEnd { select: false })]
+    #[case::prepend_to_start('i', KeyModifiers::SHIFT, EditCommand::MoveToLineStart { select: false })]
+    fn entering_insert_repaints_after_the_cursor_move(
+        #[case] c: char,
+        #[case] modifiers: KeyModifiers,
+        #[case] edit: EditCommand,
+    ) {
+        let mut vi = Vi {
+            mode: ViMode::Normal,
+            ..Default::default()
+        };
+        let result = vi.parse_event(key(KeyCode::Char(c), modifiers));
+
+        assert_eq!(
+            result,
+            ReedlineEvent::Multiple(vec![
+                ReedlineEvent::Edit(vec![edit]),
+                ReedlineEvent::Repaint,
+            ])
+        );
+        assert!(matches!(vi.mode, ViMode::Insert));
+    }
+
+    #[test]
+    fn i_in_normal_repaints_without_duplicating_its_bare_repaint() {
+        // `i` already yields `Multiple([Repaint])` from the command layer;
+        // the dispatch-layer wrap must not add a second one.
+        let mut vi = Vi {
+            mode: ViMode::Normal,
+            ..Default::default()
+        };
+        let result = vi.parse_event(key(KeyCode::Char('i'), KeyModifiers::NONE));
+
+        assert_eq!(
+            result,
+            ReedlineEvent::Multiple(vec![ReedlineEvent::Repaint])
+        );
+        assert!(matches!(vi.mode, ViMode::Insert));
+    }
+
+    #[test]
+    fn cw_repaints_without_duplicating_the_change_semihack_repaint() {
+        // `c<motion>` already ends with `Repaint` (the semihack in
+        // `command.rs`); entering Insert must not add another.
+        let mut vi = Vi {
+            mode: ViMode::Normal,
+            ..Default::default()
+        };
+        let _ = vi.parse_event(key(KeyCode::Char('c'), KeyModifiers::NONE));
+        let result = vi.parse_event(key(KeyCode::Char('w'), KeyModifiers::NONE));
+
+        assert_eq!(
+            result,
+            ReedlineEvent::Multiple(vec![
+                ReedlineEvent::Edit(vec![EditCommand::Cut {
+                    target: MotionTarget::Word {
+                        kind: WordKind::Word,
+                        edge: WordEdge::End,
+                        direction: Direction::Forward,
+                    },
+                    granularity: Granularity::CharWise
+                }]),
+                ReedlineEvent::Repaint,
+            ])
+        );
+        assert!(matches!(vi.mode, ViMode::Insert));
+    }
+
+    #[test]
+    fn commands_staying_in_normal_do_not_gain_a_repaint() {
+        // `dw`/`yy` report `Some(Normal)` from `changes_mode` while already
+        // in Normal, and a plain move reports no mode at all; none of them
+        // may gain a spurious trailing `Repaint`.
+        let mut vi = Vi {
+            mode: ViMode::Normal,
+            ..Default::default()
+        };
+        let _ = vi.parse_event(key(KeyCode::Char('d'), KeyModifiers::NONE));
+        let dw = vi.parse_event(key(KeyCode::Char('w'), KeyModifiers::NONE));
+        assert_eq!(
+            dw,
+            ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Cut {
+                target: MotionTarget::Word {
+                    kind: WordKind::Word,
+                    edge: WordEdge::Start,
+                    direction: Direction::Forward,
+                },
+                granularity: Granularity::CharWise
+            }])]),
+        );
+        assert!(matches!(vi.mode, ViMode::Normal));
+
+        let mut vi = Vi {
+            mode: ViMode::Normal,
+            ..Default::default()
+        };
+        let _ = vi.parse_event(key(KeyCode::Char('y'), KeyModifiers::NONE));
+        let yy = vi.parse_event(key(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert_eq!(
+            yy,
+            ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Copy {
+                target: MotionTarget::LineEdge(Direction::Forward),
+                granularity: Granularity::LineWise
+            }])]),
+        );
+        assert!(matches!(vi.mode, ViMode::Normal));
+
+        assert_eq!(
+            in_normal(KeyCode::Char('w'), KeyModifiers::NONE),
+            ReedlineEvent::Multiple(vec![ReedlineEvent::Edit(vec![EditCommand::Move(
+                MotionTarget::Word {
+                    kind: WordKind::Word,
+                    edge: WordEdge::Start,
+                    direction: Direction::Forward,
+                }
+            )])]),
+        );
     }
 
     #[test]
@@ -1116,29 +1390,35 @@ mod test {
         assert_eq!(dot, ReedlineEvent::Multiple(vec![dw]));
     }
 
-    // --- ViChangeMode ---
+    // --- SwitchMode ---
 
     #[rstest]
-    #[case("insert", ViMode::Insert)]
-    #[case("Normal", ViMode::Normal)]
-    #[case("VISUAL", ViMode::Visual)]
-    fn change_mode_event_switches_the_machine(#[case] name: &str, #[case] expected: ViMode) {
+    #[case(PromptViMode::Insert, ViMode::Insert)]
+    #[case(PromptViMode::Normal, ViMode::Normal)]
+    #[case(PromptViMode::Visual, ViMode::Visual)]
+    fn switch_mode_event_switches_the_machine(
+        #[case] target: PromptViMode,
+        #[case] expected: ViMode,
+    ) {
         let mut vi = Vi::default();
-        let status = vi.handle_mode_specific_event(ReedlineEvent::ViChangeMode(name.into()));
+        let status =
+            vi.handle_mode_specific_event(ReedlineEvent::SwitchMode(PromptEditMode::Vi(target)));
         assert!(matches!(status, EventStatus::Handled));
         assert_eq!(vi.mode, expected);
     }
 
     #[test]
-    fn change_mode_event_rejects_an_unknown_mode() {
+    fn switch_mode_event_declines_another_machine() {
         let mut vi = Vi::default();
-        let status = vi.handle_mode_specific_event(ReedlineEvent::ViChangeMode("select".into()));
+        let status = vi.handle_mode_specific_event(ReedlineEvent::SwitchMode(
+            PromptEditMode::Helix(crate::PromptHelixMode::Normal),
+        ));
         assert!(matches!(status, EventStatus::Inapplicable));
         assert_eq!(vi.mode, ViMode::Insert);
     }
 
     #[test]
-    fn change_mode_event_abandons_a_half_typed_sequence() {
+    fn switch_mode_event_abandons_a_half_typed_sequence() {
         let mut vi = Vi {
             mode: ViMode::Normal,
             ..Default::default()
@@ -1149,8 +1429,174 @@ mod test {
         let _ = vi.parse_event(key(KeyCode::Char('f'), KeyModifiers::NONE));
         assert!(!vi.cache.is_empty(), "setup: sequence is armed");
 
-        vi.handle_mode_specific_event(ReedlineEvent::ViChangeMode("insert".into()));
+        vi.handle_mode_specific_event(ReedlineEvent::SwitchMode(PromptEditMode::Vi(
+            PromptViMode::Insert,
+        )));
         assert!(vi.cache.is_empty());
         assert_eq!(vi.mode, ViMode::Insert);
+    }
+
+    /// A key the sequence has no use for still reaches the table, and the
+    /// binding found there abandons the half-typed sequence, as in helix: the
+    /// character after it starts fresh instead of serving as `f`'s argument.
+    #[test]
+    fn a_bound_key_fires_during_a_half_typed_sequence_and_abandons_it() {
+        let mut normal = crate::default_vi_normal_keybindings();
+        normal.add_binding(
+            KeyModifiers::NONE,
+            KeyCode::F(5),
+            ReedlineEvent::ClearScreen,
+        );
+        let mut vi = Vi::new(
+            crate::default_vi_insert_keybindings(),
+            normal,
+            crate::default_vi_visual_keybindings(),
+        );
+        vi.mode = ViMode::Normal;
+        let _ = vi.parse_event(key(KeyCode::Char('f'), KeyModifiers::NONE));
+        assert!(!vi.cache.is_empty(), "setup: sequence is armed");
+
+        assert_eq!(
+            vi.parse_event(key(KeyCode::F(5), KeyModifiers::NONE)),
+            ReedlineEvent::ClearScreen
+        );
+        assert!(vi.cache.is_empty());
+        assert_eq!(
+            vi.parse_event(key(KeyCode::Char('x'), KeyModifiers::NONE)),
+            in_normal(KeyCode::Char('x'), KeyModifiers::NONE)
+        );
+    }
+
+    // --- visual keybinding table ---
+
+    /// Visual has its own table: a binding placed there fires after `v`, and a
+    /// binding placed only in the normal table does not.
+    #[test]
+    fn visual_mode_reads_its_own_keybinding_table() {
+        let mut normal = default_vi_normal_keybindings();
+        normal.add_binding(
+            KeyModifiers::CONTROL,
+            KeyCode::Char('t'),
+            ReedlineEvent::ClearScrollback,
+        );
+        let mut visual = default_vi_visual_keybindings();
+        visual.add_binding(
+            KeyModifiers::CONTROL,
+            KeyCode::Char('t'),
+            ReedlineEvent::ClearScreen,
+        );
+        let mut vi = Vi {
+            mode: ViMode::Normal,
+            ..Vi::new(default_vi_insert_keybindings(), normal, visual)
+        };
+
+        assert_eq!(
+            vi.parse_event(key(KeyCode::Char('t'), KeyModifiers::CONTROL)),
+            ReedlineEvent::ClearScrollback
+        );
+        let _ = vi.parse_event(key(KeyCode::Char('v'), KeyModifiers::NONE));
+        assert_eq!(vi.mode, ViMode::Visual, "setup: `v` enters visual");
+        assert_eq!(
+            vi.parse_event(key(KeyCode::Char('t'), KeyModifiers::CONTROL)),
+            ReedlineEvent::ClearScreen
+        );
+    }
+
+    fn in_visual(code: KeyCode, modifiers: KeyModifiers) -> ReedlineEvent {
+        in_mode(ViMode::Visual, code, modifiers)
+    }
+
+    fn word_start(direction: Direction) -> MotionTarget {
+        MotionTarget::Word {
+            kind: WordKind::Word,
+            edge: WordEdge::Start,
+            direction,
+        }
+    }
+
+    /// A navigation key in visual extends like the modal key it stands for,
+    /// where the normal table's would collapse the selection and restart it.
+    #[rstest]
+    #[case::left_is_h(KeyCode::Left, KeyModifiers::NONE, EditCommand::MoveLeft { select: true })]
+    #[case::right_is_l(KeyCode::Right, KeyModifiers::NONE, EditCommand::MoveRight { select: true })]
+    #[case::backspace_is_h(KeyCode::Backspace, KeyModifiers::NONE, EditCommand::MoveLeft { select: true })]
+    #[case::up_is_k(KeyCode::Up, KeyModifiers::NONE, EditCommand::MoveLineUp { select: true })]
+    #[case::down_is_j(KeyCode::Down, KeyModifiers::NONE, EditCommand::MoveLineDown { select: true })]
+    #[case::ctrl_p_is_k(KeyCode::Char('p'), KeyModifiers::CONTROL, EditCommand::MoveLineUp { select: true })]
+    #[case::ctrl_n_is_j(KeyCode::Char('n'), KeyModifiers::CONTROL, EditCommand::MoveLineDown { select: true })]
+    #[case::ctrl_left_is_b(
+        KeyCode::Left,
+        KeyModifiers::CONTROL,
+        EditCommand::Extend(word_start(Direction::Backward))
+    )]
+    #[case::ctrl_right_is_w(
+        KeyCode::Right,
+        KeyModifiers::CONTROL,
+        EditCommand::Extend(word_start(Direction::Forward))
+    )]
+    #[case::home_is_0(
+        KeyCode::Home,
+        KeyModifiers::NONE,
+        EditCommand::Extend(MotionTarget::LineEdge(Direction::Backward))
+    )]
+    #[case::end_is_dollar(
+        KeyCode::End,
+        KeyModifiers::NONE,
+        EditCommand::Extend(MotionTarget::LineEdge(Direction::Forward))
+    )]
+    #[case::ctrl_a_is_0(
+        KeyCode::Char('a'),
+        KeyModifiers::CONTROL,
+        EditCommand::Extend(MotionTarget::LineEdge(Direction::Backward))
+    )]
+    #[case::ctrl_e_is_dollar(
+        KeyCode::Char('e'),
+        KeyModifiers::CONTROL,
+        EditCommand::Extend(MotionTarget::LineEdge(Direction::Forward))
+    )]
+    #[case::ctrl_home_is_gg(
+        KeyCode::Home,
+        KeyModifiers::CONTROL,
+        EditCommand::Extend(MotionTarget::BufferEdge(Direction::Backward))
+    )]
+    #[case::ctrl_end_is_g(
+        KeyCode::End,
+        KeyModifiers::CONTROL,
+        EditCommand::Extend(MotionTarget::BufferEdge(Direction::Forward))
+    )]
+    fn visual_navigation_keys_extend_the_selection(
+        #[case] code: KeyCode,
+        #[case] modifiers: KeyModifiers,
+        #[case] expected: EditCommand,
+    ) {
+        assert_eq!(
+            in_visual(code, modifiers),
+            ReedlineEvent::Edit(vec![expected])
+        );
+    }
+
+    /// `Delete` is `d`: it takes the selection and returns to normal, which a
+    /// table binding can only do through `SwitchMode`.
+    #[test]
+    fn visual_delete_cuts_the_selection_and_leaves_visual() {
+        assert_eq!(
+            in_visual(KeyCode::Delete, KeyModifiers::NONE),
+            ReedlineEvent::Multiple(vec![
+                ReedlineEvent::Edit(vec![EditCommand::CutSelection {
+                    granularity: Granularity::CharWise
+                }]),
+                ReedlineEvent::SwitchMode(PromptEditMode::Vi(PromptViMode::Normal)),
+            ])
+        );
+    }
+
+    /// The visual table must not leak into normal, where an open menu takes
+    /// the arrows first and `Right` accepts a history hint.
+    #[test]
+    fn normal_mode_arrows_keep_menu_navigation() {
+        assert_eq!(
+            in_normal(KeyCode::Left, KeyModifiers::NONE),
+            ReedlineEvent::UntilFound(vec![ReedlineEvent::MenuLeft, ReedlineEvent::Left])
+        );
     }
 }

@@ -197,6 +197,10 @@ pub enum PromptEditModeDiscriminants {
     #[strum(serialize = "ViInsert", serialize = "vi_insert")]
     ViInsert,
 
+    /// Vi visual mode
+    #[strum(serialize = "ViVisual", serialize = "vi_visual")]
+    ViVisual,
+
     /// Helix normal mode
     #[strum(serialize = "HelixNormal", serialize = "helix_normal")]
     HelixNormal,
@@ -246,11 +250,9 @@ impl IntoDiscriminant for PromptEditMode {
         match self {
             Self::Default => Self::Discriminant::Default,
             Self::Emacs => Self::Discriminant::Emacs,
-            // Vi visual still shares Normal's discriminant: it uses the
-            // normal-mode keybindings, differing only in selection geometry.
-            // Splitting that pair is its own change.
-            Self::Vi(Vi::Normal | Vi::Visual) => Self::Discriminant::ViNormal,
+            Self::Vi(Vi::Normal) => Self::Discriminant::ViNormal,
             Self::Vi(Vi::Insert) => Self::Discriminant::ViInsert,
+            Self::Vi(Vi::Visual) => Self::Discriminant::ViVisual,
             Self::Helix(Helix::Normal) => Self::Discriminant::HelixNormal,
             Self::Helix(Helix::Insert) => Self::Discriminant::HelixInsert,
             Self::Helix(Helix::Select) => Self::Discriminant::HelixSelect,
@@ -297,6 +299,24 @@ pub trait Prompt: Send {
     /// Whether to render right prompt on the last line
     fn right_prompt_on_last_line(&self) -> bool {
         false
+    }
+
+    /// Lines painted below the input, separated by `\n`
+    ///
+    /// `screen_width` is the terminal's width in columns, for a footer that
+    /// aligns or truncates its lines, as [`StatusLine::status`] gets it.
+    ///
+    /// The footer takes the rows below the [`StatusLine`](crate::StatusLine),
+    /// above any menu, and is drawn the same way: lines wrap at the screen
+    /// width, control characters show escaped, SGR is kept while coloring is
+    /// on. When the screen cannot fit both, or a menu needs the rows, the
+    /// footer gives way first. Like the status line it is hidden in history
+    /// search, and with the hint once the line is submitted.
+    ///
+    /// [`StatusLine::status`]: crate::StatusLine::status
+    fn render_prompt_footer(&self, screen_width: u16) -> Cow<'_, str> {
+        let _ = screen_width;
+        Cow::Borrowed("")
     }
 }
 
@@ -346,17 +366,19 @@ mod test {
     }
 
     #[test]
-    fn vi_visual_still_shares_the_normal_discriminant() {
-        // Pinned so splitting the vi pair stays a conscious edit.
+    fn each_vi_mode_gets_its_own_discriminant() {
+        // Visual used to share normal's discriminant because it shared the
+        // normal keybinding table. It has its own table now, so a host can
+        // address it (`mode: vi_visual`) like any other state.
         use PromptEditModeDiscriminants as D;
-        assert_eq!(
-            PromptEditMode::Vi(PromptViMode::Visual).discriminant(),
-            D::ViNormal,
-        );
-        assert_eq!(
-            PromptEditMode::Vi(PromptViMode::Normal).discriminant(),
-            D::ViNormal,
-        );
+        use PromptViMode::{Insert, Normal, Visual};
+        for (mode, expected) in [
+            (Normal, D::ViNormal),
+            (Insert, D::ViInsert),
+            (Visual, D::ViVisual),
+        ] {
+            assert_eq!(PromptEditMode::Vi(mode).discriminant(), expected);
+        }
     }
 
     #[test]

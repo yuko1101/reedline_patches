@@ -73,17 +73,52 @@ pub enum MenuEvent {
     PreviousPage,
 }
 
+/// Where a menu is drawn below the cursor's row: on rows it has to itself,
+/// or over what those rows hold. See [`Menu::placement`].
+///
+/// The rows [`Menu::menu_string`] returns are rows of the screen either
+/// way, counted from its first column. The placement only says how much of
+/// them is the menu's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MenuPlacement {
+    /// The rows are the menu's from the first column to the last. Whatever
+    /// else would be drawn below the cursor's row, the rest of a buffer of
+    /// several lines, is not drawn while the menu is open.
+    #[default]
+    Block,
+    /// Of each row only the `width` columns from `column` are the menu's,
+    /// and the menu draws nothing but blanks outside them. The lines of
+    /// the buffer below the cursor's stay, and the rectangle is drawn over
+    /// them:
+    ///
+    /// ```text
+    /// > ls fi|            the cursor after `fi`
+    /// : cat╭──────╮txt    the second line, under the box
+    /// : pwd│file_a│
+    ///      │file_b│
+    ///      ╰──────╯
+    /// ```
+    ///
+    /// The rectangle takes the rows it needs and moves nothing: it is
+    /// drawn over whatever is in its way, a status line and the prompt
+    /// footer below the buffer included, as a completion box is in an
+    /// editor.
+    Anchored {
+        /// The first screen column of the rectangle.
+        column: u16,
+        /// Columns the rectangle takes.
+        width: u16,
+    },
+}
+
 /// Trait that defines how a menu will be printed by the painter
 pub trait Menu: Send {
     /// Get MenuSettings
-    fn settings(&self) -> &MenuSettings {
-        // We panic here, so this function has base implementation
-        // so existing menus will not break.
-        // if a breaking change is ok, this can be removed
-        panic!(
-            "`settings` requires a manual implementation per menu. It has a base implementation to not break existing menus"
-        )
-    }
+    ///
+    /// The default `name` and `indicator` read through here, and the engine
+    /// looks a menu up by `name` on every menu event, so a menu has to own a
+    /// [`MenuSettings`] and hand it out.
+    fn settings(&self) -> &MenuSettings;
 
     /// Menu name
     fn name(&self) -> &str {
@@ -180,6 +215,9 @@ pub trait Menu: Send {
     fn menu_required_lines(&self, terminal_columns: u16) -> u16;
 
     /// Creates the menu representation as a string which will be painted by the painter
+    ///
+    /// Rows are separated by `\n`. The painter's writer adds the `\r` that
+    /// raw mode needs, and leaves a `\r\n` as it is.
     fn menu_string(&self, available_lines: u16, use_ansi_coloring: bool) -> String;
 
     /// Minimum rows that should be displayed by the menu
@@ -216,6 +254,41 @@ pub trait Menu: Send {
     fn set_cursor_pos(&mut self, _pos: (u16, u16)) {
         // empty implementation to make it optional
     }
+
+    /// Where the rows of [`Menu::menu_string`] go, as the menu stands
+    /// after [`Menu::update_working_details`]: on rows of their own, which
+    /// is the default, or as a rectangle over the lines below the cursor's.
+    /// See [`MenuPlacement`].
+    ///
+    /// `use_ansi_coloring` is what `menu_string` is called with, for a
+    /// menu that draws something more without color, as a selection marker
+    /// beside its entries.
+    ///
+    /// Only the frame painter
+    /// ([`Reedline::with_frame_painter`](crate::Reedline::with_frame_painter))
+    /// asks. The streaming painter prints every menu on rows of its own,
+    /// and an anchored menu is drawn there as before, the columns outside
+    /// its rectangle blank.
+    fn placement(&self, _use_ansi_coloring: bool) -> MenuPlacement {
+        MenuPlacement::Block
+    }
+
+    /// Get the index of the entry in (`column`, `menu_row`), where `column` is
+    /// the terminal column and `menu_row` is the zero-indexed row starting from
+    /// the first line of the menu. `available_lines` is the maximum amount of
+    /// lines that the menu can take.
+    fn selection_at(
+        &self,
+        _column: u16,
+        _menu_row: u16,
+        _terminal_columns: u16,
+        _available_lines: u16,
+    ) -> Option<usize> {
+        None
+    }
+
+    /// Select the entry with the given index.
+    fn set_selection(&mut self, _index: usize) {}
 }
 
 /// Struct to store configuration for a menu.
@@ -234,6 +307,10 @@ pub struct MenuSettings {
     /// Optional override for the buffer range replaced on selection.
     /// If `None`, the menu uses `Suggestion::span` as-is.
     output_mode: Option<OutputMode>,
+    /// Punctuation that extends a completable word, when the menu should close
+    /// at the end of the word it was opened for. `None` keeps it open for the
+    /// rest of the line.
+    word_chars: Option<String>,
 }
 
 impl Default for MenuSettings {
@@ -245,6 +322,7 @@ impl Default for MenuSettings {
             only_buffer_difference: false,
             input_mode: None,
             output_mode: None,
+            word_chars: None,
         }
     }
 }
@@ -292,6 +370,22 @@ impl MenuSettings {
     pub fn with_output_mode(mut self, mode: OutputMode) -> Self {
         self.output_mode = Some(mode);
         self
+    }
+
+    /// Close the menu once a typed character can no longer extend the word it
+    /// was opened for. See [`MenuBuilder::with_word_chars`].
+    #[must_use]
+    pub fn with_word_chars(mut self, word_chars: impl Into<String>) -> Self {
+        self.word_chars = Some(word_chars.into());
+        self
+    }
+
+    /// Whether `c` ends the word this menu was opened for. Always false when
+    /// the menu has no word characters set, which is the default.
+    pub fn word_ends_at(&self, c: char) -> bool {
+        self.word_chars
+            .as_ref()
+            .is_some_and(|word_chars| !c.is_alphanumeric() && !word_chars.contains(c))
     }
 
     /// Resolves input_mode and only_buffer_difference into concrete InputMode.
@@ -412,6 +506,23 @@ pub trait MenuBuilder: Menu + Sized {
         self.settings_mut().output_mode = Some(mode);
         self
     }
+
+    /// Close this menu once a typed character can no longer extend the word it
+    /// was opened for, instead of refiltering for the rest of the line.
+    ///
+    /// An alphanumeric character always extends a word; `word_chars` lists the
+    /// punctuation that also does. `"_."` suits SQL identifiers, `"_-./"`
+    /// suits paths. A menu that never calls this keeps the default, no word
+    /// characters, and stays open for the rest of the line, which is what a
+    /// menu filtering on whole command lines, such as a history menu, wants.
+    ///
+    /// Only characters typed into the line end a word; text inserted whole,
+    /// such as a bracketed paste, does not.
+    #[must_use]
+    fn with_word_chars(mut self, word_chars: impl Into<String>) -> Self {
+        self.settings_mut().word_chars = Some(word_chars.into());
+        self
+    }
 }
 
 /// Allowed menus in Reedline
@@ -444,19 +555,6 @@ impl ReedlineMenu {
             | Self::HistoryMenu(menu)
             | Self::WithCompleter { menu, .. } => menu.as_mut(),
         }
-    }
-
-    /// Whether updating this menu runs a completer supplied by the host.
-    ///
-    /// Host completers own the tty while they run and may shell out to a program that
-    /// scrolls the terminal (nushell's external completer running `fzf --height`),
-    /// leaving the painter's cached prompt anchor pointing at the wrong row.
-    /// Reedline cannot tell whether a given completer does that, so any host completer
-    /// is assumed to. [`HistoryMenu`](Self::HistoryMenu) is the one case it can rule
-    /// out: it is answered by reedline's own in-process [`HistoryCompleter`], which
-    /// never yields the terminal. See #1130.
-    pub(crate) fn queries_host_completer(&self) -> bool {
-        !matches!(self, Self::HistoryMenu(_))
     }
 
     pub(crate) fn can_partially_complete(
@@ -646,31 +744,31 @@ impl Menu for ReedlineMenu {
     fn set_cursor_pos(&mut self, pos: (u16, u16)) {
         self.as_mut().set_cursor_pos(pos);
     }
+
+    fn placement(&self, use_ansi_coloring: bool) -> MenuPlacement {
+        self.as_ref().placement(use_ansi_coloring)
+    }
+
+    fn selection_at(
+        &self,
+        column: u16,
+        menu_row: u16,
+        terminal_columns: u16,
+        available_lines: u16,
+    ) -> Option<usize> {
+        self.as_ref()
+            .selection_at(column, menu_row, terminal_columns, available_lines)
+    }
+
+    fn set_selection(&mut self, index: usize) {
+        self.as_mut().set_selection(index);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::DefaultCompleter;
     use rstest::rstest;
-
-    /// The prompt anchor is only re-verified for menus that can run host code, since
-    /// that is the only thing reedline cannot see past. A history menu is answered
-    /// in-process, so it must not pay a `cursor::position()` round-trip per keystroke.
-    /// See #1130.
-    #[test]
-    fn only_a_host_completer_can_have_scrolled_the_terminal() {
-        let menu = || Box::new(ColumnarMenu::default()) as Box<dyn Menu>;
-
-        assert!(ReedlineMenu::EngineCompleter(menu()).queries_host_completer());
-        assert!(ReedlineMenu::WithCompleter {
-            menu: menu(),
-            completer: Box::<DefaultCompleter>::default(),
-        }
-        .queries_host_completer());
-
-        assert!(!ReedlineMenu::HistoryMenu(menu()).queries_host_completer());
-    }
 
     #[rstest]
     #[case::bool_only_false(false, None, InputMode::CursorPrefix)]
@@ -689,5 +787,72 @@ mod tests {
             settings = settings.with_input_mode(mode);
         }
         assert_eq!(settings.effective_input_mode(), expected);
+    }
+
+    /// Answers every query with one suggestion naming where it came from.
+    struct Source(&'static str);
+
+    impl Completer for Source {
+        fn complete(&mut self, _line: &str, pos: usize) -> crate::CompletionResult {
+            crate::CompletionResult::fresh(vec![Suggestion {
+                value: self.0.to_string(),
+                span: crate::Span { start: 0, end: pos },
+                ..Default::default()
+            }])
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Refresh {
+        Values,
+        WorkingDetails,
+        PartialCompletion,
+    }
+
+    /// Each variant asks its own source: the engine's completer, the history,
+    /// or the completer it was built with. That holds for every way the engine
+    /// refreshes a menu.
+    #[rstest]
+    fn each_variant_completes_from_its_own_source(
+        #[values(Refresh::Values, Refresh::WorkingDetails, Refresh::PartialCompletion)]
+        refresh: Refresh,
+    ) {
+        use crate::{FileBackedHistory, HistoryItem, Painter, UndoBehavior};
+
+        let mut history = FileBackedHistory::new(4).unwrap();
+        history
+            .save(HistoryItem::from_command_line("from history"))
+            .unwrap();
+        let menu = || Box::new(ColumnarMenu::default()) as Box<dyn Menu>;
+
+        for (mut menu, source) in [
+            (ReedlineMenu::EngineCompleter(menu()), "from engine"),
+            (ReedlineMenu::HistoryMenu(menu()), "from history"),
+            (
+                ReedlineMenu::WithCompleter {
+                    menu: menu(),
+                    completer: Box::new(Source("from own")),
+                },
+                "from own",
+            ),
+        ] {
+            let mut editor = Editor::default();
+            editor.set_buffer("from".to_string(), UndoBehavior::CreateUndoPoint);
+            let mut engine = Source("from engine");
+            match refresh {
+                Refresh::Values => menu.update_values(&mut editor, &mut engine, &history),
+                Refresh::WorkingDetails => {
+                    let mut painter = Painter::new(crate::painting::W::sink());
+                    painter.handle_resize(40, 10);
+                    menu.menu_event(MenuEvent::Activate(false));
+                    menu.update_working_details(&mut editor, &mut engine, &history, &painter);
+                }
+                Refresh::PartialCompletion => {
+                    menu.can_partially_complete(false, &mut editor, &mut engine, &history);
+                }
+            }
+            let values: Vec<_> = menu.get_values().iter().map(|s| s.value.as_str()).collect();
+            assert_eq!(values, [source]);
+        }
     }
 }

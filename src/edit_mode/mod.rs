@@ -13,7 +13,9 @@ pub use helix::{
     default_helix_select_keybindings, Helix,
 };
 pub use keybindings::Keybindings;
-pub use vi::{default_vi_insert_keybindings, default_vi_normal_keybindings, Vi};
+pub use vi::{
+    default_vi_insert_keybindings, default_vi_normal_keybindings, default_vi_visual_keybindings, Vi,
+};
 
 use crossterm::event::{Event, KeyModifiers, MouseEvent, MouseEventKind};
 
@@ -41,7 +43,7 @@ fn parse_non_key_event(event: Event) -> ReedlineEvent {
         Event::FocusGained => ReedlineEvent::None,
         Event::FocusLost => ReedlineEvent::None,
         Event::Paste(body) => ReedlineEvent::Edit(vec![EditCommand::InsertString(
-            body.replace("\r\n", "\n").replace('\r', "\n"),
+            crate::core_editor::normalize_line_endings(&body),
         )]),
     }
 }
@@ -55,7 +57,7 @@ fn is_plain_char(modifiers: KeyModifiers) -> bool {
 /// Modifier sets under which a `KeyCode::Char` is *typed text* (data), not a
 /// chord: everything [`is_plain_char`] accepts, plus the Ctrl-Alt combinations
 /// some terminals report for AltGr.
-fn is_text_char(modifiers: KeyModifiers) -> bool {
+pub(crate) fn is_text_char(modifiers: KeyModifiers) -> bool {
     is_plain_char(modifiers)
         || modifiers == KeyModifiers::CONTROL | KeyModifiers::ALT
         || modifiers == KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT

@@ -1,18 +1,16 @@
-use super::{Menu, MenuBuilder, MenuEvent, MenuSettings};
+use super::{Menu, MenuBuilder, MenuEvent, MenuPlacement, MenuSettings};
 use crate::{
     core_editor::Editor,
     menu_functions::{
         available_lines, get_match_indices, resolve_completer_input, scroll_offset,
-        style_suggestion, truncate_with_ansi, CompletionDisplay, CompletionPhase,
+        style_suggestion, truncate_with_ansi, CommonPrefix, CompletionDisplay, CompletionPhase,
     },
-    painting::Painter,
+    painting::{line_width, Painter},
     Completer, Suggestion,
 };
-use itertools::{
-    EitherOrBoth::{Both, Left, Right},
-    Itertools,
-};
 use nu_ansi_term::ansi::RESET;
+use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, Ordering};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -128,6 +126,8 @@ struct IdeMenuDetails {
     pub space_right: u16,
     /// Corrected description offset, based on the available space
     pub description_offset: u16,
+    /// Number of suggestions that fit on screen, used as the page size
+    pub visible_items: u16,
 }
 
 /// Menu to present suggestions like similar to Ide completion menus
@@ -156,6 +156,10 @@ pub struct IdeMenu {
     event: Option<MenuEvent>,
     /// String collected after the menu is activated
     input: Option<String>,
+    /// Whether the last paint moved the completion box one column to the
+    /// right for the plain selection marker. Only the paint is told whether
+    /// it is colored, and a click has to land on the box as it was drawn.
+    marker_shifted_box: AtomicBool,
 }
 
 impl Default for IdeMenu {
@@ -171,6 +175,7 @@ impl Default for IdeMenu {
             skip_values: 0,
             event: None,
             input: None,
+            marker_shifted_box: AtomicBool::new(false),
         }
     }
 }
@@ -291,6 +296,50 @@ impl IdeMenu {
     }
 }
 
+/// Marks the selected row where color cannot.
+const PLAIN_MARKER: &str = ">";
+
+/// Narrowest width `truncate_with_ansi` can cut to, the width of its ellipsis.
+const TRUNCATION_MIN_WIDTH: usize = 3;
+
+/// Where the plain selection marker finds its column.
+#[derive(Clone, Copy, PartialEq)]
+enum MarkerColumn {
+    /// The last of the free columns left of the completion box.
+    Gap,
+    /// A column made by moving the box one to the right.
+    Shift,
+    /// A column of the selected value, as nothing else is to spare.
+    Value,
+}
+
+impl MarkerColumn {
+    /// `gap` is the free columns directly left of the completion box and
+    /// `space_right` those between the menu and the right edge.
+    fn new(gap: u16, space_right: u16) -> Self {
+        if gap > 0 {
+            Self::Gap
+        } else if space_right > 0 {
+            Self::Shift
+        } else {
+            Self::Value
+        }
+    }
+}
+
+/// The longest prefix of `value` at most `width` columns wide, without its
+/// ANSI escapes and without an ellipsis.
+fn cut_to_width(value: &str, width: usize) -> String {
+    let mut cut = String::new();
+    for grapheme in strip_ansi_escapes::strip_str(value).graphemes(true) {
+        if cut.width() + grapheme.width() > width {
+            break;
+        }
+        cut.push_str(grapheme);
+    }
+    cut
+}
+
 // Menu functionality
 impl IdeMenu {
     fn move_next(&mut self) {
@@ -307,6 +356,22 @@ impl IdeMenu {
         } else {
             self.selected = self.completions.suggestions().len().saturating_sub(1) as u16;
         }
+    }
+
+    /// Move the selection one page down, stopping at the last suggestion
+    fn move_next_page(&mut self) {
+        let last = (self.completions.suggestions().len() as u16).saturating_sub(1);
+        self.selected = self
+            .selected
+            .saturating_add(self.working_details.visible_items.max(1))
+            .min(last);
+    }
+
+    /// Move the selection one page up, stopping at the first suggestion
+    fn move_previous_page(&mut self) {
+        self.selected = self
+            .selected
+            .saturating_sub(self.working_details.visible_items.max(1));
     }
 
     fn index(&self) -> usize {
@@ -349,6 +414,26 @@ impl IdeMenu {
             .min(self.default_details.max_description_height);
 
         values.max(description_height)
+    }
+
+    /// Whether a description is drawn, and left of the completion box.
+    fn has_description_left(&self) -> bool {
+        let details = &self.working_details;
+        !details.description_is_right && details.description_width > 0
+    }
+
+    /// Where the plain selection marker goes, `None` with color, which
+    /// marks the selection itself. Its column is the menu's indentation,
+    /// or the gap after a description on the left.
+    fn marker_column(&self, use_ansi_coloring: bool) -> Option<MarkerColumn> {
+        let details = &self.working_details;
+        let description_left = self.has_description_left();
+        let gap = if description_left {
+            details.description_offset
+        } else {
+            details.space_left
+        };
+        (!use_ansi_coloring).then(|| MarkerColumn::new(gap, details.space_right))
     }
 
     fn no_records_msg(&self, use_ansi_coloring: bool) -> String {
@@ -479,6 +564,7 @@ impl IdeMenu {
         index: usize,
         use_ansi_coloring: bool,
         padding: usize,
+        marker_in_value: bool,
     ) -> String {
         let border_width = if self.default_details.border.is_some() {
             2
@@ -490,7 +576,7 @@ impl IdeMenu {
             .default_details
             .border
             .as_ref()
-            .map(|border| border.vertical)
+            .map(|border| border.vertical.to_string())
             .unwrap_or_default();
 
         let display_value = suggestion.display_value();
@@ -544,14 +630,33 @@ impl IdeMenu {
                 RESET,
                 vertical_border,
             )
-        } else {
-            let marker = if index == self.index() { ">" } else { "" };
+        } else if marker_in_value && index == self.index() {
+            // The marker takes its column from the padding right of the
+            // value, or from the value when that already fills the row.
+            let value_width = max_string_width.saturating_sub(PLAIN_MARKER.width());
+            let string = if value_width >= TRUNCATION_MIN_WIDTH {
+                truncate_with_ansi(display_value, value_width)
+            } else {
+                Cow::Owned(cut_to_width(display_value, value_width))
+            };
+            let padding_right = (self.working_details.completion_width as usize).saturating_sub(
+                line_width(&string) + PLAIN_MARKER.width() + border_width + padding,
+            );
 
             format!(
                 "{}{}{}{}{}{}",
                 vertical_border,
                 " ".repeat(padding),
-                marker,
+                PLAIN_MARKER,
+                string,
+                " ".repeat(padding_right),
+                vertical_border,
+            )
+        } else {
+            format!(
+                "{}{}{}{}{}",
+                vertical_border,
+                " ".repeat(padding),
                 string,
                 " ".repeat(padding_right),
                 vertical_border,
@@ -573,10 +678,9 @@ impl IdeMenu {
             MenuEvent::Deactivate => {}
             MenuEvent::NextElement | MenuEvent::MoveDown => self.move_next(),
             MenuEvent::PreviousElement | MenuEvent::MoveUp => self.move_previous(),
-            MenuEvent::MoveLeft
-            | MenuEvent::MoveRight
-            | MenuEvent::PreviousPage
-            | MenuEvent::NextPage => {}
+            MenuEvent::NextPage => self.move_next_page(),
+            MenuEvent::PreviousPage => self.move_previous_page(),
+            MenuEvent::MoveLeft | MenuEvent::MoveRight => {}
         }
     }
 
@@ -618,6 +722,7 @@ impl IdeMenu {
             + self.working_details.description_width;
 
         let visible_items = available_lines.saturating_sub(border_width);
+        self.working_details.visible_items = visible_items;
         self.skip_values = scroll_offset(self.selected, self.skip_values, visible_items);
     }
 
@@ -765,21 +870,28 @@ impl Menu for IdeMenu {
         editor: &mut Editor,
         completer: &mut dyn Completer,
     ) -> bool {
+        if self.completions.retains_prefix_for(editor) {
+            return false;
+        }
         // If the values were already updated (e.g. quick completions are true)
         // there is no need to update the values from the menu
         if !values_updated {
             self.update_values(editor, completer);
         }
 
-        // `common_prefix` guards against stale completions
-        if self.completions.common_prefix(editor) {
-            // Recalculate spans for replacement
-            self.update_values(editor, completer);
-
-            true
-        } else {
-            false
+        match self
+            .completions
+            .apply_common_prefix(editor, !self.phase.provisional())
+        {
+            CommonPrefix::Unchanged => return false,
+            CommonPrefix::Inserted => self.update_values(editor, completer),
+            CommonPrefix::Retained => {
+                if let Some(MenuEvent::Activate(updated)) = &mut self.event {
+                    *updated = true;
+                }
+            }
         }
+        true
     }
 
     fn set_active(&mut self, active: bool) {
@@ -847,6 +959,57 @@ impl Menu for IdeMenu {
         self.completions.suggestions()
     }
 
+    fn selection_at(
+        &self,
+        column: u16,
+        menu_row: u16,
+        _terminal_columns: u16,
+        available_lines: u16,
+    ) -> Option<usize> {
+        if self.get_values().is_empty() {
+            return None;
+        }
+
+        let border = self.default_details.border.is_some() as u16;
+        let menu_row = menu_row.checked_sub(border)?;
+
+        // A description on the left is drawn between the spacing and the box.
+        let details = &self.working_details;
+        let description_left = if details.description_is_right {
+            0
+        } else {
+            details.description_width + details.description_offset
+        };
+        let shift = self.marker_shifted_box.load(Ordering::Relaxed) as u16;
+        let menu_left = details.space_left + description_left + shift;
+        let menu_right = menu_left + self.working_details.completion_width;
+        if column < menu_left + border || column + border >= menu_right {
+            return None;
+        }
+
+        let visible_rows = available_lines
+            .min(self.default_details.max_completion_height)
+            .saturating_sub(border * 2);
+        if menu_row >= visible_rows {
+            return None;
+        }
+
+        let index = (self.skip_values + menu_row) as usize;
+        if index >= self.get_values().len() {
+            return None;
+        }
+
+        Some(index)
+    }
+
+    fn set_selection(&mut self, index: usize) {
+        if index >= self.get_values().len() {
+            return;
+        }
+
+        self.selected = index as u16;
+    }
+
     fn results_are_provisional(&self) -> bool {
         self.phase.provisional()
     }
@@ -870,6 +1033,14 @@ impl Menu for IdeMenu {
                 self.no_records_msg(use_ansi_coloring)
             }
         } else {
+            // Without color a `>` marks the selection, in the column left of
+            // the completion box. That is the menu's indentation, or the gap
+            // after a description on the left.
+            let description_left = self.has_description_left();
+            let marker_column = self.marker_column(use_ansi_coloring);
+            let shift = usize::from(marker_column == Some(MarkerColumn::Shift));
+            self.marker_shifted_box.store(shift == 1, Ordering::Relaxed);
+
             let border_width = if self.default_details.border.is_some() {
                 2
             } else {
@@ -902,6 +1073,7 @@ impl Menu for IdeMenu {
                         index,
                         use_ansi_coloring,
                         corrected_padding,
+                        marker_column == Some(MarkerColumn::Value),
                     )
                 })
                 .collect::<Vec<String>>();
@@ -946,79 +1118,116 @@ impl Menu for IdeMenu {
 
             let distance_left = &" ".repeat(self.working_details.space_left as usize);
 
+            // The `columns` free ones left of the completion box on `row`,
+            // with the marker in the last of them, or in one more.
+            let selected_row = self
+                .index()
+                .checked_sub(skip_values)
+                .map(|row| row + border_width as usize / 2);
+            let left_of_box = |row: usize, columns: u16| {
+                let columns = columns as usize;
+                let marker = if selected_row == Some(row) {
+                    PLAIN_MARKER
+                } else {
+                    " "
+                };
+                match marker_column {
+                    Some(MarkerColumn::Gap) => " ".repeat(columns.saturating_sub(1)) + marker,
+                    Some(MarkerColumn::Shift) => " ".repeat(columns) + marker,
+                    Some(MarkerColumn::Value) | None => " ".repeat(columns),
+                }
+            };
+
+            let rows = strings.len().max(description_lines.len());
+
             // Horizontally join the description lines with the suggestion lines
             if self.working_details.description_is_right {
-                for (idx, pair) in strings
-                    .clone()
-                    .iter()
-                    .zip_longest(description_lines.iter())
-                    .enumerate()
-                {
-                    match pair {
-                        Both(_suggestion_line, description_line) => {
-                            strings[idx] = format!(
+                for i in 0..rows {
+                    match (strings.get(i), description_lines.get(i)) {
+                        (Some(_), Some(desc)) => {
+                            strings[i] = format!(
                                 "{}{}{}{}",
-                                distance_left,
-                                strings[idx],
+                                left_of_box(i, self.working_details.space_left),
+                                strings[i],
                                 " ".repeat(self.working_details.description_offset as usize),
-                                description_line,
+                                desc,
                             )
                         }
-                        Left(suggestion_line) => {
-                            strings[idx] = format!("{distance_left}{suggestion_line}");
+                        (Some(sug), None) => {
+                            strings[i] =
+                                format!("{}{sug}", left_of_box(i, self.working_details.space_left));
                         }
-                        Right(description_line) => strings.push(format!(
+                        (None, Some(desc)) => strings.push(format!(
                             "{}{}",
                             " ".repeat(
                                 (self.working_details.completion_width
                                     + self.working_details.description_offset)
                                     as usize
+                                    + shift
                             ) + distance_left,
-                            description_line,
+                            desc,
                         )),
+                        (None, None) => {}
+                    }
+                }
+            } else if description_left {
+                for i in 0..rows {
+                    match (strings.get(i), description_lines.get(i)) {
+                        (Some(sug), Some(desc)) => {
+                            strings[i] = format!(
+                                "{}{}{}{}",
+                                distance_left,
+                                desc,
+                                left_of_box(i, self.working_details.description_offset),
+                                sug,
+                            )
+                        }
+                        (Some(sug), None) => {
+                            strings[i] = format!(
+                                "{}{}{}",
+                                " ".repeat(self.working_details.description_width as usize)
+                                    + distance_left,
+                                left_of_box(i, self.working_details.description_offset),
+                                sug,
+                            );
+                        }
+                        (None, Some(desc)) => strings.push(format!("{distance_left}{desc}",)),
+                        (None, None) => {}
                     }
                 }
             } else {
-                for (idx, pair) in strings
-                    .clone()
-                    .iter()
-                    .zip_longest(description_lines.iter())
-                    .enumerate()
-                {
-                    match pair {
-                        Both(suggestion_line, description_line) => {
-                            strings[idx] = format!(
-                                "{}{}{}{}",
-                                distance_left,
-                                description_line,
-                                " ".repeat(self.working_details.description_offset as usize),
-                                suggestion_line,
-                            )
-                        }
-                        Left(suggestion_line) => {
-                            strings[idx] = format!(
-                                "{}{}",
-                                " ".repeat(
-                                    (self.working_details.description_width
-                                        + self.working_details.description_offset)
-                                        as usize
-                                ) + distance_left,
-                                suggestion_line,
-                            );
-                        }
-                        Right(description_line) => {
-                            strings.push(format!("{distance_left}{description_line}",))
-                        }
-                    }
+                for (i, sug) in strings.iter_mut().enumerate() {
+                    *sug = format!("{}{sug}", left_of_box(i, self.working_details.space_left));
                 }
             }
-
-            strings.join("\r\n")
+            strings.join("\n")
         }
     }
 
     fn set_cursor_pos(&mut self, pos: (u16, u16)) {
         self.working_details.cursor_col = pos.0;
+    }
+
+    /// The completion box with its description, and the column of the
+    /// plain marker where that is outside both. The message of a menu
+    /// without values is no box and takes rows of its own.
+    fn placement(&self, use_ansi_coloring: bool) -> MenuPlacement {
+        if self.get_values().is_empty() {
+            return MenuPlacement::Block;
+        }
+        let details = &self.working_details;
+        let description_left = self.has_description_left();
+        // Columns the marker adds left of the rectangle, and in all. In
+        // the gap after a description on the left it is inside already.
+        let (left, added) = match self.marker_column(use_ansi_coloring) {
+            Some(MarkerColumn::Gap) if !description_left => (1, 1),
+            Some(MarkerColumn::Shift) => (0, 1),
+            Some(MarkerColumn::Gap | MarkerColumn::Value) | None => (0, 0),
+        };
+        MenuPlacement::Anchored {
+            column: details.space_left.saturating_sub(left),
+            width: details.menu_width.saturating_add(added),
+        }
     }
 }
 
@@ -1104,6 +1313,7 @@ fn truncate_string_list(list: &mut [String], truncation_chars: &str) {
 
 #[cfg(test)]
 mod tests {
+    use crate::painting::W;
     use crate::{Span, UndoBehavior};
 
     use super::*;
@@ -1420,6 +1630,31 @@ mod tests {
     }
 
     #[test]
+    fn page_moves_stop_at_first_and_last_suggestion() {
+        let vs: Vec<String> = (0..10).map(|v| v.to_string()).collect();
+        let vs: Vec<_> = vs.iter().map(|v| v.as_ref()).collect();
+        let mut completer = FakeCompleter::new(&vs);
+        let mut menu = IdeMenu::default().with_name("testmenu");
+        menu.working_details.visible_items = 4;
+        let mut editor = Editor::default();
+        menu.update_values(&mut editor, &mut completer);
+
+        let mut selected = vec![];
+        for _ in 0..4 {
+            menu.move_next_page();
+            selected.push(menu.index());
+        }
+        assert_eq!(selected, [4, 8, 9, 9]);
+
+        selected.clear();
+        for _ in 0..4 {
+            menu.move_previous_page();
+            selected.push(menu.index());
+        }
+        assert_eq!(selected, [5, 1, 0, 0]);
+    }
+
+    #[test]
     fn test_menu_replace_backtick() {
         // https://github.com/nushell/nushell/issues/7885
         let mut completer = FakeCompleter::new(&["file1.txt", "file2.txt"]);
@@ -1462,6 +1697,7 @@ mod tests {
             space_left: 50,
             space_right: 50,
             description_offset: 50,
+            ..Default::default()
         };
         let mut editor = Editor::default();
         // backtick at the end of the line
@@ -1489,6 +1725,7 @@ mod tests {
             space_left: 50,
             space_right: 50,
             description_offset: 50,
+            ..Default::default()
         };
         let mut editor = Editor::default();
 
@@ -1539,8 +1776,6 @@ mod tests {
         // anchored under the cursor, a background completion reporting `Pending`
         // (no results yet) must keep the current suggestions and position
         // Rather than hopping and jumping around
-        use crate::painting::W;
-
         let mut painter = Painter::new(W::sink());
         painter.handle_resize(100, 40);
         let mut editor = Editor::default();
@@ -1576,5 +1811,620 @@ mod tests {
             menu.working_details.space_left, anchored,
             "menu jumped horizontally when a pending update arrived"
         );
+    }
+
+    fn setup_menu(
+        menu: &mut IdeMenu,
+        editor: &mut Editor,
+        completer: &mut dyn Completer,
+        terminal_size: (u16, u16),
+    ) {
+        let mut painter = Painter::new(W::sink());
+        painter.handle_resize(terminal_size.0, terminal_size.1);
+
+        menu.menu_event(MenuEvent::Activate(false));
+        menu.update_working_details(editor, completer, &painter);
+    }
+
+    #[test]
+    fn menu_mouse_click_selection_border() {
+        let mut menu = IdeMenu::default()
+            .with_default_border()
+            .with_name("testmenu");
+        let mut editor = Editor::default();
+        let mut completer = FakeCompleter::new(&["a", "b"]);
+
+        setup_menu(&mut menu, &mut editor, &mut completer, (100, 100));
+
+        menu.working_details.space_left = 10;
+        let border = menu.default_details.border.is_some() as u16;
+        let space_left = menu.working_details.space_left;
+        let completion_width = menu.working_details.completion_width;
+
+        let (a, b, c, d, e) = (
+            0,
+            space_left + border - 1,
+            space_left + border,
+            space_left + completion_width - border - 1,
+            space_left + completion_width - border,
+        );
+
+        assert_eq!(menu.selection_at(a, 0, 100, 100), None);
+        assert_eq!(menu.selection_at(b, 0, 100, 100), None);
+        assert_eq!(menu.selection_at(c, 0, 100, 100), None);
+        assert_eq!(menu.selection_at(d, 0, 100, 100), None);
+        assert_eq!(menu.selection_at(e, 0, 100, 100), None);
+
+        assert_eq!(menu.selection_at(a, 1, 100, 100), None);
+        assert_eq!(menu.selection_at(b, 1, 100, 100), None);
+        assert_eq!(menu.selection_at(c, 1, 100, 100), Some(0));
+        assert_eq!(menu.selection_at(d, 1, 100, 100), Some(0));
+        assert_eq!(menu.selection_at(e, 1, 100, 100), None);
+
+        assert_eq!(menu.selection_at(a, 2, 100, 100), None);
+        assert_eq!(menu.selection_at(b, 2, 100, 100), None);
+        assert_eq!(menu.selection_at(c, 2, 100, 100), Some(1));
+        assert_eq!(menu.selection_at(d, 2, 100, 100), Some(1));
+        assert_eq!(menu.selection_at(e, 2, 100, 100), None);
+
+        assert_eq!(menu.selection_at(a, 3, 100, 100), None);
+        assert_eq!(menu.selection_at(b, 3, 100, 100), None);
+        assert_eq!(menu.selection_at(c, 3, 100, 100), None);
+        assert_eq!(menu.selection_at(d, 3, 100, 100), None);
+        assert_eq!(menu.selection_at(e, 3, 100, 100), None);
+    }
+
+    #[test]
+    fn menu_mouse_click_selection_noborder() {
+        let mut menu = IdeMenu::default().with_name("testmenu");
+        let mut editor = Editor::default();
+        let mut completer = FakeCompleter::new(&["a", "b"]);
+
+        setup_menu(&mut menu, &mut editor, &mut completer, (100, 100));
+
+        menu.working_details.space_left = 10;
+        let border = menu.default_details.border.is_some() as u16;
+        let space_left = menu.working_details.space_left;
+        let completion_width = menu.working_details.completion_width;
+
+        let (a, b, c, d, e) = (
+            0,
+            space_left + border - 1,
+            space_left + border,
+            space_left + completion_width - border - 1,
+            space_left + completion_width - border,
+        );
+
+        assert_eq!(menu.selection_at(a, 0, 100, 100), None);
+        assert_eq!(menu.selection_at(b, 0, 100, 100), None);
+        assert_eq!(menu.selection_at(c, 0, 100, 100), Some(0));
+        assert_eq!(menu.selection_at(d, 0, 100, 100), Some(0));
+        assert_eq!(menu.selection_at(e, 0, 100, 100), None);
+
+        assert_eq!(menu.selection_at(a, 1, 100, 100), None);
+        assert_eq!(menu.selection_at(b, 1, 100, 100), None);
+        assert_eq!(menu.selection_at(c, 1, 100, 100), Some(1));
+        assert_eq!(menu.selection_at(d, 1, 100, 100), Some(1));
+        assert_eq!(menu.selection_at(e, 1, 100, 100), None);
+
+        assert_eq!(menu.selection_at(a, 2, 100, 100), None);
+        assert_eq!(menu.selection_at(b, 2, 100, 100), None);
+        assert_eq!(menu.selection_at(c, 2, 100, 100), None);
+        assert_eq!(menu.selection_at(d, 2, 100, 100), None);
+        assert_eq!(menu.selection_at(e, 2, 100, 100), None);
+    }
+
+    #[test]
+    fn menu_mouse_click_selection_skip_border() {
+        let mut menu = IdeMenu::default()
+            .with_default_border()
+            .with_name("testmenu");
+        let mut editor = Editor::default();
+        let mut completer = FakeCompleter::new(&["a", "b"]);
+
+        setup_menu(&mut menu, &mut editor, &mut completer, (100, 100));
+
+        menu.skip_values = 1;
+        menu.working_details.space_left = 10;
+        let border = menu.default_details.border.is_some() as u16;
+        let space_left = menu.working_details.space_left;
+        let completion_width = menu.working_details.completion_width;
+
+        let (a, b, c, d, e) = (
+            0,
+            space_left + border - 1,
+            space_left + border,
+            space_left + completion_width - border - 1,
+            space_left + completion_width - border,
+        );
+
+        assert_eq!(menu.selection_at(a, 0, 100, 100), None);
+        assert_eq!(menu.selection_at(b, 0, 100, 100), None);
+        assert_eq!(menu.selection_at(c, 0, 100, 100), None);
+        assert_eq!(menu.selection_at(d, 0, 100, 100), None);
+        assert_eq!(menu.selection_at(e, 0, 100, 100), None);
+
+        assert_eq!(menu.selection_at(a, 1, 100, 100), None);
+        assert_eq!(menu.selection_at(b, 1, 100, 100), None);
+        assert_eq!(menu.selection_at(c, 1, 100, 100), Some(1));
+        assert_eq!(menu.selection_at(d, 1, 100, 100), Some(1));
+        assert_eq!(menu.selection_at(e, 1, 100, 100), None);
+
+        assert_eq!(menu.selection_at(a, 2, 100, 100), None);
+        assert_eq!(menu.selection_at(b, 2, 100, 100), None);
+        assert_eq!(menu.selection_at(c, 2, 100, 100), None);
+        assert_eq!(menu.selection_at(d, 2, 100, 100), None);
+        assert_eq!(menu.selection_at(e, 2, 100, 100), None);
+    }
+
+    #[test]
+    fn menu_mouse_click_selection_skip_noborder() {
+        let mut menu = IdeMenu::default().with_name("testmenu");
+        let mut editor = Editor::default();
+        let mut completer = FakeCompleter::new(&["a", "b"]);
+
+        setup_menu(&mut menu, &mut editor, &mut completer, (100, 100));
+
+        menu.skip_values = 1;
+        menu.working_details.space_left = 10;
+        let border = menu.default_details.border.is_some() as u16;
+        let space_left = menu.working_details.space_left;
+        let completion_width = menu.working_details.completion_width;
+
+        let (a, b, c, d, e) = (
+            0,
+            space_left + border - 1,
+            space_left + border,
+            space_left + completion_width - border - 1,
+            space_left + completion_width - border,
+        );
+
+        assert_eq!(menu.selection_at(a, 0, 100, 100), None);
+        assert_eq!(menu.selection_at(b, 0, 100, 100), None);
+        assert_eq!(menu.selection_at(c, 0, 100, 100), Some(1));
+        assert_eq!(menu.selection_at(d, 0, 100, 100), Some(1));
+        assert_eq!(menu.selection_at(e, 0, 100, 100), None);
+
+        assert_eq!(menu.selection_at(a, 1, 100, 100), None);
+        assert_eq!(menu.selection_at(b, 1, 100, 100), None);
+        assert_eq!(menu.selection_at(c, 1, 100, 100), None);
+        assert_eq!(menu.selection_at(d, 1, 100, 100), None);
+        assert_eq!(menu.selection_at(e, 1, 100, 100), None);
+    }
+
+    struct DescribedCompleter;
+
+    impl Completer for DescribedCompleter {
+        fn complete(&mut self, _line: &str, pos: usize) -> crate::CompletionResult {
+            crate::CompletionResult::fresh(
+                ["a", "b"]
+                    .map(|name| Suggestion {
+                        description: Some("a description".to_string()),
+                        ..fake_suggestion(name, pos)
+                    })
+                    .to_vec(),
+            )
+        }
+    }
+
+    /// With the description drawn on the left, the completion box starts
+    /// after it, so clicks on the description select nothing.
+    #[test]
+    fn menu_mouse_click_selection_description_left() {
+        let mut menu = IdeMenu::default()
+            .with_default_border()
+            .with_description_mode(DescriptionMode::Left)
+            .with_name("testmenu");
+        menu.set_cursor_pos((50, 0));
+        let mut editor = Editor::default();
+
+        setup_menu(&mut menu, &mut editor, &mut DescribedCompleter, (100, 100));
+
+        let details = &menu.working_details;
+        assert!(!details.description_is_right);
+        assert!(details.description_width > 0);
+        let box_left = details.space_left + details.description_width + details.description_offset;
+
+        assert_eq!(menu.selection_at(details.space_left + 1, 1, 100, 100), None);
+        assert_eq!(menu.selection_at(box_left + 1, 1, 100, 100), Some(0));
+        assert_eq!(menu.selection_at(box_left + 1, 2, 100, 100), Some(1));
+    }
+
+    fn rendered_rows(menu: IdeMenu, values: &[&str], use_ansi_coloring: bool) -> Vec<String> {
+        let mut menu = menu;
+        setup_menu(
+            &mut menu,
+            &mut Editor::default(),
+            &mut FakeCompleter::new(values),
+            (100, 20),
+        );
+        menu.menu_string(20, use_ansi_coloring)
+            .lines()
+            .map(String::from)
+            .collect()
+    }
+
+    /// Without a border there is nothing to draw at the row edges.
+    #[rstest]
+    #[case::plain(false)]
+    #[case::colored(true)]
+    fn rows_without_border_have_no_edge_chars(#[case] use_ansi_coloring: bool) {
+        let rows = rendered_rows(IdeMenu::default(), &["ab", "cd"], use_ansi_coloring);
+        assert!(rows.iter().all(|row| !row.contains('\0')), "{rows:?}");
+    }
+
+    /// The `>` marking the selection without color takes its column from the
+    /// One layout drawn without and with color, the colored rows without
+    /// their escapes, so the two can be compared column by column.
+    struct Renderings {
+        menu: IdeMenu,
+        plain: Vec<String>,
+        colored: Vec<String>,
+    }
+
+    fn renderings(
+        menu: IdeMenu,
+        completer: &mut dyn Completer,
+        cursor_col: u16,
+        terminal_width: u16,
+    ) -> Renderings {
+        let mut menu = menu;
+        menu.set_cursor_pos((cursor_col, 0));
+        setup_menu(
+            &mut menu,
+            &mut Editor::default(),
+            completer,
+            (terminal_width, 20),
+        );
+        let rows = |use_ansi_coloring| {
+            menu.menu_string(20, use_ansi_coloring)
+                .lines()
+                .map(strip_ansi_escapes::strip_str)
+                .collect::<Vec<_>>()
+        };
+        let colored = rows(true);
+        let plain = rows(false);
+        Renderings {
+            menu,
+            plain,
+            colored,
+        }
+    }
+
+    /// `row` with `cell` put in at `column`, or over what is there.
+    fn with_cell(row: &str, column: usize, cell: char, insert: bool) -> String {
+        let mut cells: Vec<char> = row.chars().collect();
+        if insert {
+            cells.insert(column, cell);
+        } else {
+            cells[column] = cell;
+        }
+        cells.into_iter().collect()
+    }
+
+    /// The column the marker is in, when exactly one row has one.
+    fn marker_column(rows: &[String]) -> Option<usize> {
+        let mut columns = rows
+            .iter()
+            .filter_map(|row| row.chars().position(|cell| cell == '>'));
+        let column = columns.next();
+        column.filter(|_| columns.next().is_none())
+    }
+
+    fn bordered(menu: IdeMenu, border: bool) -> IdeMenu {
+        if border {
+            menu.with_default_border()
+        } else {
+            menu
+        }
+    }
+
+    /// Under a cursor away from the left edge the menu is indented, and the
+    /// `>` marking the selection without color takes the last column of that
+    /// indentation. The box is the colored one, value and all.
+    #[rstest]
+    fn plain_marker_sits_left_of_an_indented_box(
+        #[values(false, true)] border: bool,
+        #[values(0, 1)] padding: u16,
+        #[values(&["abc", "de"], &["abcd", "x"], &["abcde", "x"], &["git"])] values: &[&str],
+    ) {
+        let menu = bordered(IdeMenu::default().with_padding(padding), border);
+        let drawn = renderings(menu, &mut FakeCompleter::new(values), 10, 100);
+        let box_left = drawn.menu.working_details.space_left as usize;
+        assert!(box_left > 0);
+
+        assert_eq!(marker_column(&drawn.plain), Some(box_left - 1));
+        let unmarked: Vec<_> = drawn
+            .plain
+            .iter()
+            .map(|row| with_cell(row, box_left - 1, ' ', false))
+            .collect();
+        assert_eq!(unmarked, drawn.colored);
+    }
+
+    /// A box at the left edge has no column to its left, so the whole menu
+    /// moves one to the right to make it.
+    #[rstest]
+    fn plain_marker_shifts_a_box_at_the_left_edge(
+        #[values(false, true)] border: bool,
+        #[values(0, 1)] padding: u16,
+        #[values(&["abc", "de"], &["abcd", "x"], &["abcde", "x"], &["git"])] values: &[&str],
+    ) {
+        let menu = bordered(IdeMenu::default().with_padding(padding), border);
+        let drawn = renderings(menu, &mut FakeCompleter::new(values), 0, 100);
+
+        assert_eq!(marker_column(&drawn.plain), Some(0));
+        let unmarked: Vec<_> = drawn
+            .plain
+            .iter()
+            .map(|row| row.chars().skip(1).collect::<String>())
+            .collect();
+        assert_eq!(unmarked, drawn.colored);
+    }
+
+    /// The box clicked on is the one drawn, also when it was moved.
+    #[test]
+    fn clicks_follow_a_box_shifted_for_the_marker() {
+        let drawn = renderings(
+            IdeMenu::default(),
+            &mut FakeCompleter::new(&["abc", "de"]),
+            0,
+            100,
+        );
+        assert_eq!(drawn.plain, [">abc", " de "]);
+
+        assert_eq!(drawn.menu.selection_at(0, 0, 100, 20), None);
+        assert_eq!(drawn.menu.selection_at(1, 1, 100, 20), Some(1));
+        assert_eq!(drawn.menu.selection_at(3, 0, 100, 20), Some(0));
+        assert_eq!(drawn.menu.selection_at(4, 0, 100, 20), None);
+    }
+
+    /// A box as wide as the terminal can neither spare a column nor move, so
+    /// only then the marker takes a column from the selected value.
+    #[rstest]
+    #[case::value_fits(false, &["ab", "c"], &[">ab", "c  "])]
+    #[case::no_room_for_an_ellipsis(true, &["abc", "de"], &["╭───╮", "│>ab│", "│de │", "╰───╯"])]
+    #[case::ellipsis(false, &["abcdef", "gh"], &[">ab...", "gh    "])]
+    fn plain_marker_takes_from_the_value_at_full_width(
+        #[case] border: bool,
+        #[case] values: &[&str],
+        #[case] expected: &[&str],
+    ) {
+        let terminal_width = expected[0].width() as u16;
+        let menu = bordered(IdeMenu::default(), border);
+        let drawn = renderings(menu, &mut FakeCompleter::new(values), 0, terminal_width);
+        assert_eq!(drawn.plain, expected);
+    }
+
+    fn description_left(offset: u16) -> IdeMenu {
+        IdeMenu::default()
+            .with_default_border()
+            .with_description_mode(DescriptionMode::Left)
+            .with_description_offset(offset)
+    }
+
+    /// With the description on the left the marker column is the gap
+    /// between the two boxes.
+    #[test]
+    fn plain_marker_uses_the_gap_after_a_left_description() {
+        let drawn = renderings(description_left(1), &mut DescribedCompleter, 50, 100);
+        let details = &drawn.menu.working_details;
+        assert_eq!(details.description_offset, 1);
+        let box_left = (details.space_left + details.description_width) as usize + 1;
+
+        assert_eq!(marker_column(&drawn.plain), Some(box_left - 1));
+        let unmarked: Vec<_> = drawn
+            .plain
+            .iter()
+            .map(|row| with_cell(row, box_left - 1, ' ', false))
+            .collect();
+        assert_eq!(unmarked, drawn.colored);
+    }
+
+    /// Without a gap the completion box moves one column away from the
+    /// description, which stays where it is and whole.
+    #[test]
+    fn plain_marker_parts_a_left_description_from_its_box() {
+        let drawn = renderings(description_left(0), &mut DescribedCompleter, 50, 100);
+        let details = &drawn.menu.working_details;
+        let box_left = (details.space_left + details.description_width) as usize;
+
+        assert_eq!(marker_column(&drawn.plain), Some(box_left));
+        let boxes = details.completion_width as usize + box_left;
+        let unmarked: Vec<_> = drawn
+            .plain
+            .iter()
+            .zip(&drawn.colored)
+            .map(|(_, colored)| {
+                if colored.chars().count() > box_left && colored.chars().count() <= boxes {
+                    with_cell(colored, box_left, ' ', true)
+                } else {
+                    colored.clone()
+                }
+            })
+            .collect();
+        let plain: Vec<_> = drawn
+            .plain
+            .iter()
+            .map(|row| row.replace('>', " "))
+            .collect();
+        assert_eq!(plain, unmarked);
+        assert_eq!(
+            drawn.menu.selection_at(box_left as u16 + 2, 1, 100, 20),
+            Some(0)
+        );
+        assert_eq!(
+            drawn.menu.selection_at(box_left as u16 + 1, 1, 100, 20),
+            None
+        );
+    }
+
+    /// Against the right edge that move has no room either, so the marker
+    /// takes its column from the value and no row grows past the terminal.
+    #[test]
+    fn plain_marker_never_widens_a_menu_at_the_right_edge() {
+        let drawn = renderings(description_left(0), &mut DescribedCompleter, 99, 100);
+        assert_eq!(drawn.menu.working_details.space_right, 0);
+
+        assert!(marker_column(&drawn.plain).is_some(), "{:?}", drawn.plain);
+        let widths = |rows: &[String]| rows.iter().map(|row| row.width()).collect::<Vec<_>>();
+        assert_eq!(widths(&drawn.plain), widths(&drawn.colored));
+        assert!(widths(&drawn.plain).iter().all(|width| *width <= 100));
+    }
+
+    /// The colored rows do not know about the marker.
+    #[test]
+    fn colored_rows_are_unchanged() {
+        let mut menu = IdeMenu::default().with_default_border();
+        setup_menu(
+            &mut menu,
+            &mut Editor::default(),
+            &mut FakeCompleter::new(&["abc", "de"]),
+            (100, 20),
+        );
+        assert_eq!(
+            menu.menu_string(20, true),
+            "╭───╮\n\
+             │\u{1b}[90m\u{1b}[0m\u{1b}[1;7;32mabc\u{1b}[0m│\n\
+             │\u{1b}[90m\u{1b}[0m\u{1b}[90mde \u{1b}[0m│\n\
+             ╰───╯"
+        );
+    }
+
+    /// Completions with a description that wraps to three lines at width 5.
+    struct ThreeLineDescription(&'static [&'static str]);
+
+    impl Completer for ThreeLineDescription {
+        fn complete(&mut self, _line: &str, pos: usize) -> crate::CompletionResult {
+            crate::CompletionResult::fresh(
+                self.0
+                    .iter()
+                    .map(|name| Suggestion {
+                        description: Some("one two seven".to_string()),
+                        ..fake_suggestion(name, pos)
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        }
+    }
+
+    fn described_menu(menu: IdeMenu, values: &'static [&'static str]) -> IdeMenu {
+        let mut menu = menu
+            .with_min_description_width(5)
+            .with_max_description_width(5);
+        menu.set_cursor_pos((10, 0));
+        setup_menu(
+            &mut menu,
+            &mut Editor::default(),
+            &mut ThreeLineDescription(values),
+            (40, 20),
+        );
+        menu
+    }
+
+    /// The description box joins the completion box row by row on its side,
+    /// and whichever box is taller keeps the other one's column.
+    #[rstest]
+    #[case::right(
+        DescriptionMode::Right,
+        false,
+        &["ab", "cd"],
+        &["          ab  one  ", "          cd  two  ", "              seven"]
+    )]
+    #[case::right_bordered(
+        DescriptionMode::Right,
+        true,
+        &["ab", "cd"],
+        &[
+            "         ╭───╮ ╭───╮",
+            "         │ab │ │one│",
+            "         │cd │ │two│",
+            "         ╰───╯ │sev│",
+            "               │en │",
+            "               ╰───╯",
+        ]
+    )]
+    #[case::left(
+        DescriptionMode::Left,
+        false,
+        &["ab", "cd", "ef", "gh"],
+        &["    one   ab ", "    two   cd ", "    seven ef ", "          gh "]
+    )]
+    #[case::left_bordered(
+        DescriptionMode::Left,
+        true,
+        &["ab", "cd", "ef", "gh"],
+        &[
+            "   ╭───╮ ╭───╮",
+            "   │one│ │ab │",
+            "   │two│ │cd │",
+            "   │sev│ │ef │",
+            "   │en │ │gh │",
+            "   ╰───╯ ╰───╯",
+        ]
+    )]
+    fn description_is_drawn_beside_the_completions(
+        #[case] mode: DescriptionMode,
+        #[case] border: bool,
+        #[case] values: &'static [&'static str],
+        #[case] rows: &[&str],
+    ) {
+        let menu = IdeMenu::default().with_description_mode(mode);
+        let menu = if border {
+            menu.with_default_border()
+        } else {
+            menu
+        };
+        let menu = described_menu(menu, values);
+        let shown = strip_ansi_escapes::strip_str(menu.menu_string(20, true));
+        assert_eq!(shown.lines().collect::<Vec<_>>(), rows);
+    }
+
+    #[test]
+    fn description_taller_than_its_limit_ends_in_an_ellipsis() {
+        let menu = described_menu(
+            IdeMenu::default()
+                .with_description_mode(DescriptionMode::Right)
+                .with_max_description_height(2),
+            &["ab"],
+        );
+        let shown = strip_ansi_escapes::strip_str(menu.menu_string(20, true));
+        assert_eq!(
+            shown.lines().collect::<Vec<_>>(),
+            ["          ab  one  ", "              ...  "]
+        );
+    }
+
+    /// `with_correct_cursor_pos` lines the completions up with the start of
+    /// the word being completed instead of the cursor.
+    #[rstest]
+    #[case::at_cursor(false, 10)]
+    #[case::at_word_start(true, 8)]
+    fn correct_cursor_pos_moves_the_menu_to_the_word_start(
+        #[case] correct: bool,
+        #[case] space_left: u16,
+    ) {
+        let mut menu = IdeMenu::default().with_correct_cursor_pos(correct);
+        menu.set_cursor_pos((10, 0));
+        let mut editor = Editor::default();
+        editor.set_buffer("ab".to_string(), UndoBehavior::CreateUndoPoint);
+        setup_menu(
+            &mut menu,
+            &mut editor,
+            &mut FakeCompleter::new(&["abcd", "abef"]),
+            (40, 20),
+        );
+        assert_eq!(menu.working_details.space_left, space_left);
+    }
+
+    #[rstest]
+    #[case::plain(false, "NO RECORDS FOUND".to_string())]
+    #[case::colored(true, format!(
+        "{}NO RECORDS FOUND{RESET}",
+        MenuSettings::default().color.selected_text_style.prefix()
+    ))]
+    fn empty_menu_says_so(#[case] use_ansi_coloring: bool, #[case] msg: String) {
+        let menu = IdeMenu::default();
+        assert_eq!(menu.menu_string(10, use_ansi_coloring), msg);
     }
 }

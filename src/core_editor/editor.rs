@@ -6,12 +6,35 @@ use crate::core_editor::get_system_clipboard;
 use crate::core_editor::graphemes::{next_grapheme_boundary, prev_grapheme_boundary};
 use crate::core_editor::resolve::resolve_selection;
 use crate::core_editor::{commit, line, operator_span, resolve_motion, RestPolicy};
-use crate::enums::{EditType, TextObject, TextObjectScope, TextObjectType, UndoBehavior};
+use crate::enums::{
+    EditType, TextObject, TextObjectBracket, TextObjectQuote, TextObjectScope, TextObjectType,
+    UndoBehavior,
+};
 use crate::prompt::PromptEditMode;
 use crate::{core_editor::get_local_clipboard, EditCommand};
 use crate::{Direction, Granularity, MotionTarget, WordEdge, WordKind};
 use std::cmp::{max, min};
 use std::ops::{DerefMut, Range};
+
+/// The most copies one counted paste places.
+///
+/// The edit modes cap a typed count at the same value. A host can build the
+/// command with any count though, and `str::repeat` panics once the length
+/// overflows.
+const MAX_PASTE_COUNT: usize = u16::MAX as usize;
+
+/// The brackets, then the quotes. `AnyPair` searches all of them.
+const ANY_PAIRS: &[(char, char)] = &[
+    ('(', ')'),
+    ('[', ']'),
+    ('{', '}'),
+    ('<', '>'),
+    ('\'', '\''),
+    ('"', '"'),
+    ('`', '`'),
+];
+pub(super) const BRACKET_PAIRS: &[(char, char)] = ANY_PAIRS.split_at(4).0;
+const QUOTE_PAIRS: &[(char, char)] = ANY_PAIRS.split_at(4).1;
 
 /// Stateful editor executing changes to the underlying [`LineBuffer`]
 ///
@@ -102,6 +125,17 @@ impl Editor {
     }
 
     pub(crate) fn run_edit_command(&mut self, command: &EditCommand) -> EditCommandStatus {
+        // The wrapped command comes back through here and does the selection
+        // and undo bookkeeping below itself.
+        #[cfg(feature = "system_clipboard")]
+        if let EditCommand::OnSystemClipboard(command) = command {
+            return self.run_on_system_clipboard(command);
+        }
+        if let EditCommand::Repeat { count, command } = command {
+            return self.repeat(*count, command);
+        }
+
+        let initial_cursor = self.line_buffer.cursor();
         let mut status = EditCommandStatus::Applied;
 
         match command {
@@ -126,7 +160,9 @@ impl Editor {
             EditCommand::MoveBigWordRightStart { select } => {
                 self.move_big_word_right_start(*select)
             }
-            EditCommand::MoveWordRightEnd { select } => self.move_word_right_end(*select),
+            // Deprecated alias: the same word-end target as `MoveWordRight` (#766).
+            #[allow(deprecated)]
+            EditCommand::MoveWordRightEnd { select } => self.move_word_right(*select),
             EditCommand::MoveBigWordRightEnd { select } => self.move_big_word_right_end(*select),
             EditCommand::Move(t) => {
                 let head = self.resolve_head(*t);
@@ -209,6 +245,9 @@ impl Editor {
                     self.place(selection);
                 }
             },
+            EditCommand::SelectTextObject(t) => {
+                self.select_text_object(*t);
+            }
             EditCommand::CollapseSelection(direction) => {
                 let cursor = self.line_buffer.cursor();
                 let pos = match direction {
@@ -299,13 +338,17 @@ impl Editor {
             EditCommand::CutBigWordRight => self.cut_big_word_right(),
             EditCommand::CutWordRightToNext => self.cut_word_right_to_next(),
             EditCommand::CutBigWordRightToNext => self.cut_big_word_right_to_next(),
-            EditCommand::PasteCutBufferBefore => self.insert_cut_buffer_before(),
-            EditCommand::PasteCutBufferAfter => self.insert_cut_buffer_after(),
-            EditCommand::PasteAtSelectionEdge { direction, count } => {
-                self.paste_at_selection_edge(*direction, *count)
-            }
+            EditCommand::PasteCutBufferBefore => self.paste_cut_buffer_before(),
+            EditCommand::PasteCutBufferAfter => self.paste_cut_buffer_after(),
+            EditCommand::PasteAtSelectionEdge {
+                direction,
+                count,
+                select_pasted,
+            } => self.paste_at_selection_edge(*direction, *count, *select_pasted),
+            EditCommand::ReplaceSelection { count } => self.replace_selection(*count),
             EditCommand::UppercaseWord => self.line_buffer.uppercase_word(),
             EditCommand::LowercaseWord => self.line_buffer.lowercase_word(),
+            EditCommand::CapitalizeWord => self.line_buffer.capitalize_word(),
             EditCommand::SwitchcaseChar => self.line_buffer.switchcase_char(),
             EditCommand::CapitalizeChar => self.line_buffer.capitalize_char(),
             EditCommand::SwapWords => self.line_buffer.swap_words(),
@@ -340,7 +383,8 @@ impl Editor {
             EditCommand::LowercaseSelection => self.lowercase_selection(),
             EditCommand::UppercaseSelection => self.uppercase_selection(),
             EditCommand::SwitchcaseSelection => self.switchcase_selection(),
-            EditCommand::Paste => self.paste_cut_buffer(),
+            // Same command as `PasteCutBufferBefore`, both names are public
+            EditCommand::Paste => self.paste_cut_buffer_before(),
             EditCommand::CopyFromStart => self.copy_from_start(),
             EditCommand::CopyFromStartLinewise => self.copy_from_start_linewise(),
             EditCommand::CopyFromLineStart => self.copy_from_line_start(),
@@ -398,27 +442,55 @@ impl Editor {
             }
             #[cfg(feature = "system_clipboard")]
             EditCommand::PasteSystem => self.paste_from_system(),
-            EditCommand::CutInsidePair { left, right } => self.cut_inside_pair(*left, *right),
-            EditCommand::CopyInsidePair { left, right } => self.copy_inside_pair(*left, *right),
-            EditCommand::CutAroundPair { left, right } => self.cut_around_pair(*left, *right),
-            EditCommand::CopyAroundPair { left, right } => self.copy_around_pair(*left, *right),
+            // Handled before the match, see the top of this function.
+            #[cfg(feature = "system_clipboard")]
+            EditCommand::OnSystemClipboard(_) => (),
+            EditCommand::Repeat { .. } => (),
             EditCommand::CutTextObject { text_object } => self.cut_text_object(*text_object),
             EditCommand::CopyTextObject { text_object } => self.copy_text_object(*text_object),
+            EditCommand::AddTextObject { text_object } => self.add_text_object(*text_object),
+            EditCommand::RemoveTextObject { text_object } => self.remove_text_object(*text_object),
+            EditCommand::ReplaceTextObject { old, new } => self.replace_text_object(*old, *new),
         }
+        // The system clipboard twin of `CopySelection` below. It sits apart
+        // because a `cfg` cannot gate one alternative of a pattern.
+        #[cfg(feature = "system_clipboard")]
+        let system_copy = matches!(command, EditCommand::CopySelectionSystem);
+        #[cfg(not(feature = "system_clipboard"))]
+        let system_copy = false;
         let leaves_selection = matches!(command.edit_type(), EditType::MoveCursor { select: true })
-            || matches!(command, EditCommand::PasteAtSelectionEdge { .. })
-            || (matches!(
+            || matches!(
                 command,
-                EditCommand::CopySelection
-                    | EditCommand::LowercaseSelection
-                    | EditCommand::UppercaseSelection
-                    | EditCommand::SwitchcaseSelection
-            ) && self.edit_mode.retains_selection_after_edit());
+                EditCommand::PasteAtSelectionEdge { .. } | EditCommand::ReplaceSelection { .. }
+            )
+            || ((system_copy
+                || matches!(
+                    command,
+                    EditCommand::CopySelection
+                        | EditCommand::LowercaseSelection
+                        | EditCommand::UppercaseSelection
+                        | EditCommand::SwitchcaseSelection
+                ))
+                && self.edit_mode.retains_selection_after_edit())
+            || matches!(
+                command,
+                EditCommand::ReplaceTextObject { .. }
+                    | EditCommand::AddTextObject { .. }
+                    | EditCommand::RemoveTextObject { .. }
+                    | EditCommand::CutTextObject { .. }
+                    | EditCommand::CopyTextObject { .. }
+            );
         if !leaves_selection {
             self.clear_selection();
         }
 
         self.commit_cursor();
+
+        if matches!(command.edit_type(), EditType::MoveCursor { .. })
+            && self.line_buffer.cursor() == initial_cursor
+        {
+            return EditCommandStatus::Inapplicable;
+        }
 
         let new_undo_behavior = match (command, command.edit_type()) {
             (_, EditType::MoveCursor { .. }) => UndoBehavior::MoveCursor,
@@ -444,8 +516,10 @@ impl Editor {
         // anchor: under `Block` the stored head sits on the far edge, so dropping
         // the anchor alone would strand the cursor one grapheme past where it
         // shows. Collapsing to `point(caret)` keeps it put; the commit boundary
-        // re-widens it under the active policy.
-        let caret = self.line_buffer.insertion_point();
+        // re-widens it under the active policy. The caret is the editor's
+        // policy-aware one: `LineBuffer::collapse_to_caret` always reads block
+        // geometry, which under a bar steps a forward head back a grapheme.
+        let caret = self.insertion_point();
         self.line_buffer.set_cursor(Cursor::point(caret));
     }
 
@@ -560,7 +634,7 @@ impl Editor {
     /// Adopt `mode`'s rest policy *without* committing the cursor.
     ///
     /// Called at the parse seam, before the events a mode transition emitted
-    /// are run, so those commands resolve under the new [`RestPolicy`] (e.g.
+    /// are run, so those commands resolve under the new `RestPolicy` (e.g.
     /// the Esc→normal grapheme step-back reads `OnGrapheme`). The cursor is
     /// deliberately left where insert mode put it: the emitted commands move
     /// and commit it under the new policy, and any no-command transition is
@@ -754,14 +828,12 @@ impl Editor {
         if let Some(target) = self.line_buffer.line_up_target() {
             self.move_head_to(target, select);
         }
-        self.update_undo_state(UndoBehavior::MoveCursor);
     }
 
     pub(crate) fn move_line_down(&mut self, select: bool) {
         if let Some(target) = self.line_buffer.line_down_target() {
             self.move_head_to(target, select);
         }
-        self.update_undo_state(UndoBehavior::MoveCursor);
     }
 
     /// Get the text of the current [`LineBuffer`]
@@ -839,24 +911,30 @@ impl Editor {
         self.line_buffer.is_cursor_at_last_line()
     }
 
-    pub(crate) fn is_cursor_at_buffer_end(&self) -> bool {
-        let buf = self.get_buffer();
+    /// Whether the cursor holds a selection rather than resting as a caret.
+    ///
+    /// Under a bar caret the resting cursor is an empty point, so any
+    /// non-empty cursor is a selection and shape settles it. A block caret
+    /// rests as a min-width-1 range, so shape alone cannot tell a resting
+    /// caret from a `v`-started one-grapheme selection; only the mode can.
+    /// Asking the mode under a bar caret too would miss the shift-selections
+    /// emacs and vi insert can hold.
+    pub(crate) fn cursor_is_a_selection(&self) -> bool {
         let cursor = self.line_buffer.cursor();
-        // A selection is never a clean end-of-buffer point: accepting a hint
-        // here would run through `prepare_append_at_buffer_end` and silently
-        // drop it. Under a bar caret the resting cursor is an empty point, so
-        // any non-empty cursor is a selection and shape settles it. A block
-        // caret rests as a min-width-1 range, so shape alone cannot tell a
-        // resting caret from a `v`-started one-grapheme selection covering the
-        // last grapheme; only the mode can. Asking the mode under a bar caret
-        // too would miss the shift-selections emacs and vi insert can hold.
-        let selection = if self.caret_geometry() == CaretGeometry::Block {
-            next_grapheme_boundary(buf, cursor.start()) < cursor.end()
+        if self.caret_geometry() == CaretGeometry::Block {
+            next_grapheme_boundary(self.get_buffer(), cursor.start()) < cursor.end()
                 || (!cursor.is_empty() && self.edit_mode.is_selection_mode())
         } else {
             !cursor.is_empty()
-        };
-        if selection {
+        }
+    }
+
+    pub(crate) fn is_cursor_at_buffer_end(&self) -> bool {
+        let buf = self.get_buffer();
+        // A selection is never a clean end-of-buffer point: accepting a hint
+        // here would run through `prepare_append_at_buffer_end` and silently
+        // drop it.
+        if self.cursor_is_a_selection() {
             return false;
         }
         // Measure from the visible caret: `insertion_point` already resolves
@@ -1111,73 +1189,173 @@ impl Editor {
         }
     }
 
-    fn insert_cut_buffer_before(&mut self) {
-        self.delete_selection();
-        insert_clipboard_content_before(&mut self.line_buffer, self.cut_buffer.deref_mut())
-    }
-
-    fn insert_cut_buffer_after(&mut self) {
-        // After replacing a selection the cursor already sits at the deletion
-        // point, so it must NOT skip a grapheme; only the plain no-selection `p`
-        // steps past the grapheme under the cursor before inserting.
-        let had_selection = self.line_buffer.selection_anchor().is_some();
-        self.delete_selection();
-        match self.cut_buffer.get() {
-            (content, Granularity::CharWise) => {
-                if !had_selection {
-                    self.line_buffer.move_right();
-                }
-                self.line_buffer.insert_str(&content);
-            }
-            (mut content, Granularity::LineWise) => {
-                if !content.ends_with('\n') {
-                    content.push('\n');
-                }
-                let ip = self.line_buffer.insertion_point();
-                match line::start_of_next_line(self.line_buffer.get_buffer(), ip) {
-                    // A line exists below: insert at its start so the pasted lines
-                    // land between current and next — i.e. below the current line.
-                    Some(next) => {
-                        self.line_buffer.set_insertion_point(next);
-                        self.line_buffer.insert_str(&content);
-                    }
-                    // Last line: no line below, so append after the current line's
-                    // terminator. Drop the trailing `\n` so no blank line is added,
-                    // otherwise the paste would land *above* (like `P`).
-                    None => {
-                        let trimmed = content.strip_suffix('\n').unwrap_or(&content);
-                        if self.line_buffer.is_empty() {
-                            // No current line to append below — insert as-is so an
-                            // empty buffer (e.g. after `dd` on the only line) does
-                            // not gain a leading blank line.
-                            self.line_buffer.insert_str(trimmed);
-                        } else {
-                            self.line_buffer.set_insertion_point(self.line_buffer.len());
-                            self.line_buffer.insert_str(&format!("\n{trimmed}"));
-                        }
-                    }
-                }
-            }
+    /// Helix `p`/`P`: insert `count` copies of the cut buffer at the selection
+    /// edge in `direction` and select them.
+    ///
+    /// Helix has no linewise register and reads it off the text instead:
+    /// content that ends in a line ending is pasted as whole lines, above the
+    /// selection's first line or below its last. On an unterminated last line
+    /// "below" is the buffer end, with no newline put in between, as upstream
+    /// does. A `LineWise` cut buffer, which only vi fills, gets the terminator
+    /// it stands for and takes the same path.
+    ///
+    /// Without `select_pasted` the selection stays on the text it covered, the
+    /// way upstream's `Range::map` carries one through an insertion: text put
+    /// in at or before its start pushes it along, text at or after its end
+    /// leaves it alone. Every edge this pastes at is one or the other.
+    fn paste_at_selection_edge(&mut self, direction: Direction, count: usize, select_pasted: bool) {
+        let (content, granularity) = self.cut_buffer.get();
+        if content.is_empty() {
+            return;
         }
-    }
+        let mut content = line::normalize_line_endings(&content);
+        if granularity == Granularity::LineWise && !content.ends_with('\n') {
+            content.push('\n');
+        }
 
-    fn paste_at_selection_edge(&mut self, direction: Direction, count: usize) {
-        let at = match direction {
-            Direction::Forward => self.line_buffer.cursor().end(),
-            Direction::Backward => self.line_buffer.cursor().start(),
+        let buf = self.line_buffer.get_buffer();
+        let cursor = self.line_buffer.cursor();
+        let (start, end) = (cursor.start(), cursor.end().min(buf.len()));
+        let at = match (direction, content.ends_with('\n')) {
+            (Direction::Forward, false) => end,
+            (Direction::Backward, false) => start,
+            (Direction::Backward, true) => line::start_of_line(buf, start),
+            (Direction::Forward, true) => {
+                // The last byte covered, since `end` is exclusive and may
+                // already be the next line's first byte.
+                let last = if end > start {
+                    prev_grapheme_boundary(buf, end)
+                } else {
+                    start
+                };
+                line::start_of_next_line(buf, last).unwrap_or(buf.len())
+            }
         };
 
-        match self.cut_buffer.get() {
-            (content, Granularity::CharWise) if !content.is_empty() => {
-                let to_paste = content.repeat(count);
-                self.line_buffer.set_cursor(Cursor::point(at));
-                self.line_buffer.insert_str(&to_paste);
-                self.line_buffer
-                    .set_cursor(Cursor::new(at, at + to_paste.len()));
-            }
-            // no consumer for linewise paste yet
-            _ => (),
+        let to_paste = content.repeat(count.min(MAX_PASTE_COUNT));
+        self.line_buffer.set_cursor(Cursor::point(at));
+        self.line_buffer.insert_str(&to_paste);
+        let pasted = to_paste.len();
+        self.line_buffer.set_cursor(if select_pasted {
+            Cursor::new(at, at + pasted)
+        } else if at <= start {
+            Cursor::new(cursor.anchor() + pasted, cursor.head() + pasted)
+        } else {
+            cursor
+        });
+    }
+
+    /// Helix `R`: swap the selection for `count` copies of the cut buffer and
+    /// select them.
+    ///
+    /// Both guards run before the buffer is touched. Helix skips an empty
+    /// range, and an empty cut buffer must not turn the command into a delete.
+    fn replace_selection(&mut self, count: usize) {
+        let Some((start, end)) = self.get_selection() else {
+            return;
+        };
+        let (content, _) = self.cut_buffer.get();
+        if content.is_empty() {
+            return;
         }
+        let replacement = line::normalize_line_endings(&content).repeat(count.min(MAX_PASTE_COUNT));
+        self.line_buffer.replace_range(start..end, &replacement);
+        self.line_buffer
+            .set_cursor(Cursor::new(start, start + replacement.len()));
+    }
+
+    /// Run `command` for [`EditCommand::OnSystemClipboard`], whose docs carry
+    /// the rules.
+    ///
+    /// A paste reads a scratch buffer that holds the clipboard text with its
+    /// line endings normalised: another program may have put `\r\n` there,
+    /// which the cut buffer never needs since it only holds text cut from the
+    /// line. Any other command runs on an empty scratch buffer, and what it
+    /// leaves there goes to both. A command that cuts nothing leaves the
+    /// scratch buffer empty, thus both untouched.
+    #[cfg(feature = "system_clipboard")]
+    fn run_on_system_clipboard(&mut self, command: &EditCommand) -> EditCommandStatus {
+        // A doubled wrapper has nothing to add to a single one.
+        if let EditCommand::OnSystemClipboard(command) = command {
+            return self.run_on_system_clipboard(command);
+        }
+        if command.reads_cut_buffer() {
+            let (content, granularity) = self.system_clipboard.get();
+            let content = line::normalize_line_endings(&content);
+            // Text another program put there has no type. Vim reads one off
+            // it: text that ends in a line ending is lines.
+            let granularity = if content.ends_with('\n') {
+                Granularity::LineWise
+            } else {
+                granularity
+            };
+            let mut scratch = get_local_clipboard();
+            scratch.set(&content, granularity);
+            let cut_buffer = std::mem::replace(&mut self.cut_buffer, scratch);
+            let status = self.run_edit_command(command);
+            self.cut_buffer = cut_buffer;
+            return status;
+        }
+
+        let cut_buffer = std::mem::replace(&mut self.cut_buffer, get_local_clipboard());
+        let status = self.run_edit_command(command);
+        let (content, granularity) = self.cut_buffer.get();
+        self.cut_buffer = cut_buffer;
+        if !content.is_empty() {
+            self.cut_buffer.set(&content, granularity);
+            self.system_clipboard.set(&content, granularity);
+        }
+        status
+    }
+
+    /// Run `command` `count` times for [`EditCommand::Repeat`], whose docs
+    /// carry the rules.
+    ///
+    /// Every run starts on an empty scratch buffer, so the piece it cut can
+    /// be told from what an earlier run left. A run that fills the scratch
+    /// buffer without shortening the line copied: its repeats would copy the
+    /// same text again, thus the last one stands alone. A linewise piece gets
+    /// the terminator it stands for, since the last line of the buffer is cut
+    /// without one.
+    fn repeat(&mut self, count: usize, command: &EditCommand) -> EditCommandStatus {
+        let mut status = EditCommandStatus::Inapplicable;
+        let mut run = |editor: &mut Self| {
+            if editor.run_edit_command(command) == EditCommandStatus::Applied {
+                status = EditCommandStatus::Applied;
+            }
+        };
+        if command.reads_cut_buffer() {
+            (0..count).for_each(|_| run(self));
+            return status;
+        }
+
+        let cut_buffer = std::mem::replace(&mut self.cut_buffer, get_local_clipboard());
+        let mut gathered = (String::new(), Granularity::CharWise);
+        for _ in 0..count {
+            self.cut_buffer.set("", Granularity::CharWise);
+            let len = self.line_buffer.len();
+            run(self);
+            let (mut piece, granularity) = self.cut_buffer.get();
+            if piece.is_empty() {
+                continue;
+            }
+            if self.line_buffer.len() == len {
+                gathered.0.clear();
+            } else if granularity == Granularity::LineWise && !piece.ends_with('\n') {
+                piece.push('\n');
+            }
+            if command.cuts_backward() {
+                gathered.0.insert_str(0, &piece);
+            } else {
+                gathered.0.push_str(&piece);
+            }
+            gathered.1 = granularity;
+        }
+        self.cut_buffer = cut_buffer;
+        if !gathered.0.is_empty() {
+            self.cut_buffer.set(&gathered.0, gathered.1);
+        }
+        status
     }
 
     fn move_right_until_char(
@@ -1437,14 +1615,7 @@ impl Editor {
     /// If a selection is active returns the selected range, otherwise None.
     /// The range is guaranteed to be ascending.
     pub fn get_selection(&self) -> Option<(usize, usize)> {
-        // `None` exactly when the cursor is empty (head == anchor): with the
-        // collapsed `Cursor` storage, `selection_anchor()` is derived from
-        // `!is_empty()`, so an anchor on the head is simply no selection.
-        self.line_buffer.selection_anchor()?;
-        let cursor = self.line_buffer.cursor();
-
-        // Inclusivity is geometric (widened by put_cursor).
-        Some((cursor.start(), cursor.end().min(self.line_buffer.len())))
+        self.line_buffer.get_selection()
     }
 
     /// The one-grapheme cell the caret rests on inside the active selection,
@@ -1466,16 +1637,9 @@ impl Editor {
         (cell_start < to && cell_end > from).then_some((cell_start, cell_end))
     }
 
-    fn delete_selection(&mut self) {
-        if let Some((start, end)) = self.get_selection() {
-            self.line_buffer.clear_range_safe(start..end);
-            self.clear_selection();
-        }
-    }
-
     fn backspace(&mut self) {
         if self.line_buffer.selection_anchor().is_some() {
-            self.delete_selection();
+            self.line_buffer.delete_selection();
         } else {
             self.line_buffer.delete_left_grapheme();
         }
@@ -1501,7 +1665,7 @@ impl Editor {
 
     fn delete(&mut self) {
         if self.line_buffer.selection_anchor().is_some() {
-            self.delete_selection();
+            self.line_buffer.delete_selection();
         } else {
             self.line_buffer.delete_right_grapheme();
         }
@@ -1509,7 +1673,7 @@ impl Editor {
 
     fn backspace_word(&mut self) {
         if self.line_buffer.selection_anchor().is_some() {
-            self.delete_selection();
+            self.line_buffer.delete_selection();
         } else {
             self.line_buffer.delete_word_left();
         }
@@ -1517,7 +1681,7 @@ impl Editor {
 
     fn delete_word(&mut self) {
         if self.line_buffer.selection_anchor().is_some() {
-            self.delete_selection();
+            self.line_buffer.delete_selection();
         } else {
             self.line_buffer.delete_word_right();
         }
@@ -1559,33 +1723,11 @@ impl Editor {
         );
     }
 
-    fn move_word_right_end(&mut self, select: bool) {
-        // vi-`e` lands *on* the word's last grapheme regardless of the active
-        // caret, so it resolves the word-end with `inclusive = true` (block
-        // reading) rather than the mode's geometry — distinct from emacs `M-f`,
-        // which rests on the trailing boundary. (Unbound.)
-        self.move_head_to(self.word_end_on_grapheme(WordKind::Unicode), select);
-    }
-
     fn move_big_word_right_end(&mut self, select: bool) {
-        // vi-`E` on-char — see `move_word_right_end`.
-        self.move_head_to(self.word_end_on_grapheme(WordKind::LongWord), select);
-    }
-
-    /// Forward word-end resolved with block (on-grapheme) geometry, whatever the
-    /// active caret. Backs the vi-`e`/`E`-style `*RightEnd` commands, whose
-    /// landing is the word's last grapheme rather than its trailing boundary —
-    /// so it asks the motion resolver for the block reading (`block = true`)
-    /// directly instead of the mode's geometry.
-    fn word_end_on_grapheme(&self, kind: WordKind) -> usize {
-        let target = word_target(kind, WordEdge::End, Direction::Forward);
-        resolve_motion(
-            self.get_buffer(),
-            self.insertion_point(),
-            target,
-            CaretGeometry::Block,
-        )
-        .head
+        self.apply_move(
+            word_target(WordKind::LongWord, WordEdge::End, Direction::Forward),
+            select,
+        );
     }
 
     fn insert_pair(&mut self, open: char, close: char) {
@@ -1602,6 +1744,20 @@ impl Editor {
             self.line_buffer.insert_char(close);
             self.line_buffer.set_cursor(Cursor::point(inner));
         }
+    }
+
+    /// Replace the text from the caret to the end of its line with
+    /// `before_caret` followed by `after_caret`, leaving the caret between
+    /// them, as one undo step.
+    pub(crate) fn replace_to_line_end(&mut self, before_caret: &str, after_caret: &str) {
+        let start = self.insertion_point();
+        let end = self.line_buffer.find_current_line_end();
+        self.line_buffer
+            .replace_range(start..end, &format!("{before_caret}{after_caret}"));
+        self.line_buffer
+            .set_cursor(Cursor::point(start + before_caret.len()));
+        self.commit_cursor();
+        self.update_undo_state(UndoBehavior::CreateUndoPoint);
     }
 
     pub(crate) fn is_auto_pair_closer_at_cursor(&self, close: char) -> bool {
@@ -1625,17 +1781,17 @@ impl Editor {
     }
 
     fn insert_char(&mut self, c: char) {
-        self.delete_selection();
+        self.line_buffer.delete_selection();
         self.line_buffer.insert_char(c);
     }
 
     fn insert_str(&mut self, str: &str) {
-        self.delete_selection();
+        self.line_buffer.delete_selection();
         self.line_buffer.insert_str(str);
     }
 
     fn insert_newline(&mut self) {
-        self.delete_selection();
+        self.line_buffer.delete_selection();
         self.line_buffer.insert_newline();
     }
 
@@ -1659,15 +1815,33 @@ impl Editor {
         self.line_buffer.insert_newline();
     }
 
+    /// Paste the system clipboard at the caret, replacing a selection.
+    ///
+    /// Always as characters: this is the paste of the insert modes, where
+    /// text lands where the caret is. A line yanked with vi's `"+yy` leaves
+    /// the clipboard marked linewise, which is for `"+p` to read. Line
+    /// endings are normalised as on every paste from the clipboard, since
+    /// another program may have put `\r\n` there.
+    ///
+    /// An empty clipboard pastes nothing and keeps the selection, see
+    /// [`insert_clipboard_content_before`].
     #[cfg(feature = "system_clipboard")]
     fn paste_from_system(&mut self) {
-        self.delete_selection();
-        insert_clipboard_content_before(&mut self.line_buffer, self.system_clipboard.deref_mut());
+        let (content, _) = self.system_clipboard.get();
+        if content.is_empty() {
+            return;
+        }
+        self.line_buffer.delete_selection();
+        self.line_buffer
+            .insert_str(&line::normalize_line_endings(&content));
     }
 
-    fn paste_cut_buffer(&mut self) {
-        self.delete_selection();
+    fn paste_cut_buffer_before(&mut self) {
         insert_clipboard_content_before(&mut self.line_buffer, self.cut_buffer.deref_mut());
+    }
+
+    fn paste_cut_buffer_after(&mut self) {
+        insert_clipboard_content_after(&mut self.line_buffer, self.cut_buffer.deref_mut());
     }
 
     fn cut_range(&mut self, range: Range<usize>) {
@@ -1690,20 +1864,6 @@ impl Editor {
         if range.start < range.end {
             let slice = &self.line_buffer.get_buffer()[range];
             self.cut_buffer.set(slice, granularity);
-        }
-    }
-
-    /// Delete text strictly between matching `open_char` and `close_char`.
-    fn cut_inside_pair(&mut self, open_char: char, close_char: char) {
-        if let Some(range) = self
-            .line_buffer
-            .range_inside_current_pair(open_char, close_char)
-            .or_else(|| {
-                self.line_buffer
-                    .range_inside_next_pair(open_char, close_char)
-            })
-        {
-            self.cut_range(range)
         }
     }
 
@@ -1765,17 +1925,64 @@ impl Editor {
         &self,
         text_object_scope: TextObjectScope,
         matching_pair_group: &[(char, char)],
+        check_next: bool,
     ) -> Option<Range<usize>> {
+        let scoped = |pair_range: Range<usize>| match text_object_scope {
+            TextObjectScope::Inner => Some(pair_range),
+            TextObjectScope::Around => self.expand_range_to_include_pair(pair_range),
+        };
+        if let Some(selection) = self.selection_wider_than_the_caret() {
+            return self.pair_around_selection(selection, matching_pair_group, scoped);
+        }
         self.line_buffer
             .range_inside_current_pair_in_group(matching_pair_group)
             .or_else(|| {
-                self.line_buffer
-                    .range_inside_next_pair_in_group(matching_pair_group)
+                if check_next {
+                    self.line_buffer
+                        .range_inside_next_pair_in_group(matching_pair_group)
+                } else {
+                    None
+                }
             })
-            .and_then(|pair_range| match text_object_scope {
-                TextObjectScope::Inner => Some(pair_range),
-                TextObjectScope::Around => self.expand_range_to_include_pair(pair_range),
-            })
+            .and_then(scoped)
+    }
+
+    /// The selection, when it covers more than the grapheme under a block
+    /// caret.
+    fn selection_wider_than_the_caret(&self) -> Option<Range<usize>> {
+        let cursor = self.line_buffer.cursor();
+        let caret = self.line_buffer.insertion_point();
+        let caret_block = caret..self.line_buffer.grapheme_right_index_from_pos(caret);
+        (!cursor.is_empty() && cursor.to_range() != caret_block).then(|| cursor.to_range())
+    }
+
+    /// The innermost pair, as `scoped` makes it, that holds more than
+    /// `selection`. A pair the selection already covers is stepped out of,
+    /// so that selecting a pair again grows the selection to the next one
+    /// around it, as helix and vim visual mode do.
+    fn pair_around_selection(
+        &self,
+        selection: Range<usize>,
+        matching_pair_group: &[(char, char)],
+        scoped: impl Fn(Range<usize>) -> Option<Range<usize>>,
+    ) -> Option<Range<usize>> {
+        let mut from = self.line_buffer.insertion_point();
+        while let Some(inside) = self
+            .line_buffer
+            .range_inside_pair_in_group_at(from, matching_pair_group)
+        {
+            let range = scoped(inside.clone())?;
+            if range.start <= selection.start && selection.end <= range.end && range != selection {
+                return Some(range);
+            }
+            // Past this pair's closing delimiter, inside the one around it.
+            let past = self.line_buffer.grapheme_right_index_from_pos(inside.end);
+            if past <= from {
+                return None;
+            }
+            from = past;
+        }
+        None
     }
 
     /// Returns `Some(Range<usize>)` for range inside brackets (`()`, `[]`, `{}`)
@@ -1791,9 +1998,17 @@ impl Editor {
     fn bracket_text_object_range(
         &self,
         text_object_scope: TextObjectScope,
+        brackets_type: TextObjectBracket,
+        check_next: bool,
     ) -> Option<Range<usize>> {
-        const BRACKET_PAIRS: &[(char, char)] = &[('(', ')'), ('[', ']'), ('{', '}')];
-        self.matching_pair_group_text_object_range(text_object_scope, BRACKET_PAIRS)
+        let pairs = match brackets_type {
+            TextObjectBracket::Parenthesis => &BRACKET_PAIRS[0..1],
+            TextObjectBracket::SquareBracket => &BRACKET_PAIRS[1..2],
+            TextObjectBracket::CurlyBracket => &BRACKET_PAIRS[2..3],
+            TextObjectBracket::AngleBracket => &BRACKET_PAIRS[3..4],
+            TextObjectBracket::All => BRACKET_PAIRS,
+        };
+        self.matching_pair_group_text_object_range(text_object_scope, pairs, check_next)
     }
 
     /// Returns `Some(Range<usize>)` for the range inside quotes (`""`, `''` or `\`\`\`)
@@ -1807,9 +2022,19 @@ impl Editor {
     ///
     /// If multiple quote types exist, returns the innermost pair that surrounds
     /// the cursor. Handles empty quotes as zero-length ranges inside quote.
-    fn quote_text_object_range(&self, text_object_scope: TextObjectScope) -> Option<Range<usize>> {
-        const QUOTE_PAIRS: &[(char, char)] = &[('"', '"'), ('\'', '\''), ('`', '`')];
-        self.matching_pair_group_text_object_range(text_object_scope, QUOTE_PAIRS)
+    fn quote_text_object_range(
+        &self,
+        text_object_scope: TextObjectScope,
+        quote_type: TextObjectQuote,
+        check_next: bool,
+    ) -> Option<Range<usize>> {
+        let pairs = match quote_type {
+            TextObjectQuote::SingleQuote => &QUOTE_PAIRS[0..1],
+            TextObjectQuote::DoubleQuote => &QUOTE_PAIRS[1..2],
+            TextObjectQuote::Tick => &QUOTE_PAIRS[2..3],
+            TextObjectQuote::All => QUOTE_PAIRS,
+        };
+        self.matching_pair_group_text_object_range(text_object_scope, pairs, check_next)
     }
 
     /// Get the bounds for a text object operation
@@ -1817,9 +2042,46 @@ impl Editor {
         match text_object.object_type {
             TextObjectType::Word => Some(self.word_text_object_range(text_object.scope)),
             TextObjectType::BigWord => Some(self.big_word_text_object_range(text_object.scope)),
-            TextObjectType::Brackets => self.bracket_text_object_range(text_object.scope),
-            TextObjectType::Quote => self.quote_text_object_range(text_object.scope),
+            TextObjectType::Brackets(brackets_type) => self.bracket_text_object_range(
+                text_object.scope,
+                brackets_type,
+                text_object.check_next,
+            ),
+            TextObjectType::Quotes(quote_type) => {
+                self.quote_text_object_range(text_object.scope, quote_type, text_object.check_next)
+            }
+            TextObjectType::Pair { left, right } => self.matching_pair_group_text_object_range(
+                text_object.scope,
+                &[(left, right)],
+                text_object.check_next,
+            ),
+            TextObjectType::AnyPair => self.matching_pair_group_text_object_range(
+                text_object.scope,
+                ANY_PAIRS,
+                text_object.check_next,
+            ),
         }
+    }
+
+    /// The range inside the pair around the cursor and the byte lengths of its
+    /// two delimiters, or `None` for a word. The lengths come from the buffer,
+    /// since `AnyPair` and the `All` groups only know which pair they matched
+    /// once it is found.
+    fn surrounding_pair(
+        &self,
+        text_object: TextObjectType,
+    ) -> Option<(Range<usize>, usize, usize)> {
+        if !text_object.is_pair() {
+            return None;
+        }
+        let inner = self.text_object_range(TextObject {
+            scope: TextObjectScope::Inner,
+            object_type: text_object,
+            check_next: false,
+        })?;
+        let outer = self.expand_range_to_include_pair(inner.clone())?;
+        let (left_len, right_len) = (inner.start - outer.start, outer.end - inner.end);
+        Some((inner, left_len, right_len))
     }
 
     fn cut_text_object(&mut self, text_object: TextObject) {
@@ -1831,6 +2093,124 @@ impl Editor {
     fn copy_text_object(&mut self, text_object: TextObject) {
         if let Some(range) = self.text_object_range(text_object) {
             self.copy_range(range);
+        }
+    }
+
+    fn add_text_object(&mut self, text_object: TextObjectType) {
+        let Some(pair) = text_object.to_chars() else {
+            return;
+        };
+        let cursor = self.line_buffer.cursor();
+        let cursor_forward = cursor.with_direction(super::cursor::Direction::Forward);
+        self.line_buffer.set_cursor(cursor_forward);
+        self.line_buffer.insert_char(pair.1);
+        self.line_buffer.set_cursor(cursor_forward.flip());
+        self.line_buffer.insert_char(pair.0);
+        self.place(Cursor::new(
+            cursor.anchor() + pair.0.len_utf8(),
+            cursor.head() + pair.0.len_utf8(),
+        ));
+    }
+
+    fn remove_text_object(&mut self, text_object: TextObjectType) {
+        let cursor = self.line_buffer.cursor();
+        // Searched from the caret, as selecting the pair is: the head of a
+        // block caret is past the grapheme it covers.
+        self.line_buffer
+            .set_cursor(Cursor::point(self.line_buffer.insertion_point()));
+        let Some((range, left_len, right_len)) = self.surrounding_pair(text_object) else {
+            self.line_buffer.set_cursor(cursor);
+            return;
+        };
+        self.remove_pair_at(cursor, range, left_len, right_len);
+    }
+
+    /// Deletes the delimiters around `range`, the inside of a pair, and keeps
+    /// `cursor` on the same text.
+    fn remove_pair_at(
+        &mut self,
+        cursor: Cursor,
+        range: Range<usize>,
+        left_len: usize,
+        right_len: usize,
+    ) {
+        let range = range.start - left_len..range.end;
+        self.line_buffer
+            .clear_range(range.end..range.end + right_len);
+        self.line_buffer
+            .clear_range(range.start..range.start + left_len);
+        let is_range_empty = (range.end - range.start) == left_len;
+        let mut anchor = cursor.anchor();
+        if cursor.anchor() > range.start || cursor.anchor() == range.start && is_range_empty {
+            anchor = anchor.saturating_sub(left_len);
+        }
+        if cursor.anchor() > range.end {
+            anchor = anchor.saturating_sub(right_len);
+        }
+        let mut head = cursor.head();
+        if cursor.head() > range.start || is_range_empty {
+            head = head.saturating_sub(left_len);
+        }
+        if cursor.head() > range.end || cursor.head() == range.end && is_range_empty {
+            head = head.saturating_sub(right_len);
+        }
+        let new_cursor = Cursor::new(anchor, head);
+        self.place(new_cursor);
+    }
+    fn replace_text_object(&mut self, old: TextObjectType, new: TextObjectType) {
+        let Some((new_left_len, new_right_len)) =
+            new.to_chars().map(|(l, r)| (l.len_utf8(), r.len_utf8()))
+        else {
+            return;
+        };
+        let cursor = self.line_buffer.cursor();
+        self.line_buffer
+            .set_cursor(Cursor::point(self.line_buffer.insertion_point()));
+        let Some((range, old_left_len, old_right_len)) = self.surrounding_pair(old) else {
+            self.line_buffer.set_cursor(cursor);
+            return;
+        };
+        self.remove_pair_at(
+            Cursor::point(cursor.head()),
+            range.clone(),
+            old_left_len,
+            old_right_len,
+        );
+        self.line_buffer.set_cursor(Cursor::new(
+            range.start - old_left_len,
+            range.end - old_left_len,
+        ));
+        self.add_text_object(new);
+
+        let (left_diff, right_diff) = (
+            old_left_len as isize - new_left_len as isize,
+            old_right_len as isize - new_right_len as isize,
+        );
+        if left_diff == 0 && right_diff == 0 {
+            self.place(cursor);
+            return;
+        }
+        let mut anchor = cursor.anchor();
+        if cursor.anchor() >= range.start {
+            anchor = anchor.saturating_sub_signed(left_diff);
+        }
+        if cursor.anchor() > range.end {
+            anchor = anchor.saturating_sub_signed(right_diff);
+        }
+        let mut head = cursor.head();
+        if cursor.head() >= range.start {
+            head = head.saturating_sub_signed(left_diff);
+        }
+        if cursor.head() > range.end {
+            head = head.saturating_sub_signed(right_diff);
+        }
+        let new_cursor = Cursor::new(anchor, head);
+        self.place(new_cursor);
+    }
+
+    fn select_text_object(&mut self, text_object: TextObject) {
+        if let Some(range) = self.text_object_range(text_object) {
+            self.place(Cursor::new(range.start, range.end));
         }
     }
 
@@ -1959,20 +2339,6 @@ impl Editor {
         }
     }
 
-    /// Copy text strictly between matching `open_char` and `close_char`.
-    fn copy_inside_pair(&mut self, open_char: char, close_char: char) {
-        if let Some(range) = self
-            .line_buffer
-            .range_inside_current_pair(open_char, close_char)
-            .or_else(|| {
-                self.line_buffer
-                    .range_inside_next_pair(open_char, close_char)
-            })
-        {
-            self.copy_range(range);
-        }
-    }
-
     /// Expand the range to include `open_char` and `close_char`
     fn expand_range_to_include_pair(&self, range: Range<usize>) -> Option<Range<usize>> {
         let start = self.line_buffer.grapheme_left_index_from_pos(range.start);
@@ -1980,40 +2346,21 @@ impl Editor {
 
         Some(start..end)
     }
-
-    /// Delete text around matching `open_char` and `close_char` (including the pair characters).
-    fn cut_around_pair(&mut self, open_char: char, close_char: char) {
-        if let Some(around_range) = self
-            .line_buffer
-            .range_inside_current_pair(open_char, close_char)
-            .or_else(|| {
-                self.line_buffer
-                    .range_inside_next_pair(open_char, close_char)
-            })
-            .and_then(|range| self.expand_range_to_include_pair(range))
-        {
-            self.cut_range(around_range);
-        }
-    }
-
-    /// Copy text around matching `open_char` and `close_char` (including the pair characters).
-    fn copy_around_pair(&mut self, open_char: char, close_char: char) {
-        if let Some(around_range) = self
-            .line_buffer
-            .range_inside_current_pair(open_char, close_char)
-            .or_else(|| {
-                self.line_buffer
-                    .range_inside_next_pair(open_char, close_char)
-            })
-            .and_then(|range| self.expand_range_to_include_pair(range))
-        {
-            self.copy_range(around_range);
-        }
-    }
 }
 
+/// Replaces the selection, if any, then inserts the clipboard content before
+/// the caret. Linewise content lands above the current line (vi `P`).
+///
+/// An empty clipboard pastes nothing and must not turn the command into a
+/// delete of the selection. That is also how a system clipboard reads when it
+/// cannot be reached or holds no text.
 fn insert_clipboard_content_before(line_buffer: &mut LineBuffer, clipboard: &mut dyn Clipboard) {
-    match clipboard.get() {
+    let content = clipboard.get();
+    if content.0.is_empty() {
+        return;
+    }
+    line_buffer.delete_selection();
+    match content {
         (content, Granularity::CharWise) => {
             line_buffer.insert_str(&content);
         }
@@ -2023,6 +2370,59 @@ fn insert_clipboard_content_before(line_buffer: &mut LineBuffer, clipboard: &mut
                 content.push('\n');
             }
             line_buffer.insert_str(&content);
+        }
+    }
+}
+
+/// Replaces the selection, if any, then inserts the clipboard content after
+/// the caret. Linewise content lands below the current line (vi `p`).
+///
+/// An empty clipboard is a no-op, as in [`insert_clipboard_content_before`].
+fn insert_clipboard_content_after(line_buffer: &mut LineBuffer, clipboard: &mut dyn Clipboard) {
+    let content = clipboard.get();
+    if content.0.is_empty() {
+        return;
+    }
+    // After replacing a selection the cursor already sits at the deletion
+    // point, so it must NOT skip a grapheme; only the plain no-selection `p`
+    // steps past the grapheme under the cursor before inserting.
+    let had_selection = line_buffer.selection_anchor().is_some();
+    line_buffer.delete_selection();
+    match content {
+        (content, Granularity::CharWise) => {
+            if !had_selection {
+                line_buffer.move_right();
+            }
+            line_buffer.insert_str(&content);
+        }
+        (mut content, Granularity::LineWise) => {
+            if !content.ends_with('\n') {
+                content.push('\n');
+            }
+            let ip = line_buffer.insertion_point();
+            match line::start_of_next_line(line_buffer.get_buffer(), ip) {
+                // A line exists below: insert at its start so the pasted lines
+                // land between current and next — i.e. below the current line.
+                Some(next) => {
+                    line_buffer.set_insertion_point(next);
+                    line_buffer.insert_str(&content);
+                }
+                // Last line: no line below, so append after the current line's
+                // terminator. Drop the trailing `\n` so no blank line is added,
+                // otherwise the paste would land *above* (like `P`).
+                None => {
+                    let trimmed = content.strip_suffix('\n').unwrap_or(&content);
+                    if line_buffer.is_empty() {
+                        // No current line to append below — insert as-is so an
+                        // empty buffer (e.g. after `dd` on the only line) does
+                        // not gain a leading blank line.
+                        line_buffer.insert_str(trimmed);
+                    } else {
+                        line_buffer.set_insertion_point(line_buffer.len());
+                        line_buffer.insert_str(&format!("\n{trimmed}"));
+                    }
+                }
+            }
         }
     }
 }
@@ -2045,6 +2445,22 @@ mod test {
         let mut editor = editor_with(buffer);
         editor.set_edit_mode(PromptEditMode::Vi(vi_mode));
         editor
+    }
+
+    /// Put a local clipboard holding `content` where the OS one sits, so a
+    /// test neither needs a display server nor clobbers the clipboard of
+    /// whoever runs it.
+    #[cfg(feature = "system_clipboard")]
+    fn with_local_system_clipboard(mut editor: Editor, content: &str) -> Editor {
+        editor.system_clipboard = get_local_clipboard();
+        editor.system_clipboard.set(content, Granularity::CharWise);
+        editor
+    }
+
+    /// Run `command` the way vi's `"+` and helix's `Space` lower it.
+    #[cfg(feature = "system_clipboard")]
+    fn run_on_system(editor: &mut Editor, command: EditCommand) {
+        editor.run_edit_command(&EditCommand::OnSystemClipboard(Box::new(command)));
     }
 
     // The Vi-normal cursor invariant ("cursor never rests past the last
@@ -2622,6 +3038,33 @@ mod test {
         assert_eq!(editor.get_selection(), None);
     }
 
+    /// Vim refuses to paste an empty register (E353) instead of deleting the
+    /// selection the paste would have replaced.
+    #[rstest]
+    #[case::after(EditCommand::PasteCutBufferAfter)]
+    #[case::before(EditCommand::PasteCutBufferBefore)]
+    #[case::emacs_yank(EditCommand::Paste)]
+    fn paste_of_an_empty_cut_buffer_keeps_the_selected_text(#[case] paste: EditCommand) {
+        let mut editor = vi_editor("foo bar", PromptViMode::Normal);
+        editor.line_buffer.set_cursor(Cursor::new(4, 7));
+
+        editor.run_edit_command(&paste);
+
+        assert_eq!(editor.get_buffer(), "foo bar");
+    }
+
+    #[test]
+    fn paste_after_of_an_empty_cut_buffer_leaves_the_cursor_alone() {
+        let mut editor = vi_editor("abc", PromptViMode::Normal);
+        editor.move_to_position(0, false);
+        editor.commit_cursor();
+
+        editor.run_edit_command(&EditCommand::PasteCutBufferAfter);
+
+        assert_eq!(editor.get_buffer(), "abc");
+        assert_eq!(editor.insertion_point(), 0);
+    }
+
     #[test]
     fn paste_after_linewise_on_last_line_lands_below() {
         // Regression: `p` on the last line fell back to the line start (no line
@@ -3002,7 +3445,35 @@ mod test {
         editor.get_buffer()[c.start()..c.end()].to_string()
     }
 
+    /// #766: a word-end move follows the caret, landing behind the word under
+    /// a bar and on its last grapheme under a block.
+    #[rstest]
+    #[case::insert_word(PromptViMode::Insert, false, 12)]
+    #[case::insert_big_word(PromptViMode::Insert, true, 16)]
+    #[case::normal_word(PromptViMode::Normal, false, 11)]
+    #[case::normal_big_word(PromptViMode::Normal, true, 15)]
+    fn word_right_end_follows_the_caret(
+        #[case] mode: PromptViMode,
+        #[case] big: bool,
+        #[case] expected: usize,
+    ) {
+        #[allow(deprecated)] // `MoveWordRightEnd` keeps working until it is removed
+        let command = if big {
+            EditCommand::MoveBigWordRightEnd { select: false }
+        } else {
+            EditCommand::MoveWordRightEnd { select: false }
+        };
+        let mut editor = vi_editor("this is some/cmd", mode);
+        editor.run_edit_command(&EditCommand::MoveToPosition {
+            position: 8, // on 's' of "some"
+            select: false,
+        });
+        editor.run_edit_command(&command);
+        assert_eq!(editor.insertion_point(), expected);
+    }
+
     #[test]
+    #[allow(deprecated)]
     fn visual_move_word_right_end_select_covers_last_grapheme() {
         // #9: a selecting word-end motion must cover the word's last grapheme
         // (inclusive block geometry), not stop one grapheme short.
@@ -3572,7 +4043,7 @@ mod test {
         use super::*;
         #[test]
         fn test_cut_selection_system() {
-            let mut editor = editor_with("This is a test!");
+            let mut editor = with_local_system_clipboard(editor_with("This is a test!"), "");
             // Build the whole-buffer selection head-first: under the unified
             // Cursor model, anchoring where the head already sits makes an empty
             // cursor that the next head move would collapse, so move the head to
@@ -3587,7 +4058,7 @@ mod test {
         #[test]
         fn test_copypaste_selection_system() {
             let s = "This is a test!";
-            let mut editor = editor_with(s);
+            let mut editor = with_local_system_clipboard(editor_with(s), "");
             // Head-first selection build; see `test_cut_selection_system`.
             editor.line_buffer.set_insertion_point(0);
             editor
@@ -3599,129 +4070,599 @@ mod test {
         }
     }
 
-    #[test]
-    fn test_cut_inside_brackets() {
-        let mut editor = editor_with("foo(bar)baz");
-        editor.move_to_position(5, false); // Move inside brackets
-        editor.cut_inside_pair('(', ')');
-        assert_eq!(editor.get_buffer(), "foo()baz");
-        assert_eq!(editor.insertion_point(), 4);
-        assert_eq!(editor.cut_buffer.get().0, "bar");
+    /// [`EditCommand::OnSystemClipboard`] as vi's `"+` lowers it, checked
+    /// against vim's register rules.
+    #[cfg(feature = "system_clipboard")]
+    mod system_register {
+        use super::*;
+        use pretty_assertions::assert_eq;
 
-        // Test with cursor outside brackets
-        let mut editor = editor_with("foo(bar)baz");
-        editor.move_to_position(0, false);
-        editor.cut_inside_pair('(', ')');
-        assert_eq!(editor.get_buffer(), "foo()baz");
-        assert_eq!(editor.insertion_point(), 4);
-        assert_eq!(editor.cut_buffer.get().0, "bar");
+        /// Vi normal mode at the buffer start, with an empty clipboard.
+        fn vi_editor(buffer: &str) -> Editor {
+            let editor = super::vi_editor(buffer, PromptViMode::Normal);
+            let mut editor = with_local_system_clipboard(editor, "");
+            editor.move_to_position(0, false);
+            editor.commit_cursor();
+            editor
+        }
 
-        // Test with no matching brackets
-        let mut editor = editor_with("foo bar baz");
-        editor.move_to_position(4, false);
-        editor.cut_inside_pair('(', ')');
-        assert_eq!(editor.get_buffer(), "foo bar baz");
-        assert_eq!(editor.insertion_point(), 4);
-        assert_eq!(editor.cut_buffer.get().0, "");
+        fn yank_line() -> EditCommand {
+            EditCommand::Copy {
+                target: MotionTarget::LineEdge(Direction::Forward),
+                granularity: Granularity::LineWise,
+            }
+        }
+
+        /// `"+yy`: vim's unnamed register follows the register that was
+        /// written, so a plain `p` afterwards pastes the same line.
+        #[test]
+        fn a_yank_fills_the_clipboard_and_the_cut_buffer_alike() {
+            let mut editor = vi_editor("foo\nbar");
+            editor.cut_buffer.set("reg", Granularity::CharWise);
+
+            run_on_system(&mut editor, yank_line());
+
+            let yanked = editor.system_clipboard.get();
+            assert!(yanked.0.starts_with("foo"));
+            assert_eq!(yanked.1, Granularity::LineWise);
+            assert_eq!(editor.cut_buffer.get(), yanked);
+        }
+
+        /// `"+p` reads the clipboard and leaves the unnamed register alone.
+        #[test]
+        fn a_paste_reads_the_clipboard_and_keeps_the_cut_buffer() {
+            let mut editor = vi_editor("ab");
+            editor.system_clipboard.set("XY", Granularity::CharWise);
+            editor.cut_buffer.set("reg", Granularity::CharWise);
+
+            run_on_system(&mut editor, EditCommand::PasteCutBufferAfter);
+
+            assert_eq!(editor.get_buffer(), "aXYb");
+            assert_eq!(editor.cut_buffer.get().0, "reg");
+            assert_eq!(editor.system_clipboard.get().0, "XY");
+        }
+
+        /// `"+yy` then `"+p`: the linewise type survives the round trip, as it
+        /// does in vim while it still owns the selection.
+        #[test]
+        fn a_yanked_line_pastes_back_as_a_line() {
+            let mut editor = vi_editor("foo\nbar");
+
+            run_on_system(&mut editor, yank_line());
+            run_on_system(&mut editor, EditCommand::PasteCutBufferAfter);
+
+            assert_eq!(editor.get_buffer(), "foo\nfoo\nbar");
+        }
+
+        /// A command that cuts nothing must not wipe either register.
+        #[rstest]
+        #[case::a_motion(EditCommand::MoveRight { select: false })]
+        #[case::a_cut_with_nothing_to_cut(EditCommand::CutFromLineStart)]
+        fn a_command_that_cuts_nothing_leaves_both_alone(#[case] command: EditCommand) {
+            let mut editor = vi_editor("ab");
+            editor.system_clipboard.set("keep", Granularity::CharWise);
+            editor.cut_buffer.set("reg", Granularity::CharWise);
+
+            run_on_system(&mut editor, command);
+
+            assert_eq!(editor.system_clipboard.get().0, "keep");
+            assert_eq!(editor.cut_buffer.get().0, "reg");
+        }
+
+        /// Visual `"+y`: the wrapper must leave the selection for the yank.
+        #[test]
+        fn the_wrapped_command_still_sees_the_selection() {
+            let mut editor = vi_editor("foo bar");
+            editor.line_buffer.set_cursor(Cursor::new(4, 7));
+
+            run_on_system(&mut editor, EditCommand::CopySelection);
+
+            assert_eq!(editor.system_clipboard.get().0, "bar");
+        }
+
+        /// A doubled wrapper still reads the clipboard: swapping the two
+        /// buffers twice would hand the paste the cut buffer back.
+        #[test]
+        fn a_doubled_wrapper_reads_the_clipboard_once() {
+            let mut editor = vi_editor("ab");
+            editor.system_clipboard.set("XY", Granularity::CharWise);
+            editor.cut_buffer.set("reg", Granularity::CharWise);
+
+            run_on_system(
+                &mut editor,
+                EditCommand::OnSystemClipboard(Box::new(EditCommand::PasteCutBufferAfter)),
+            );
+
+            assert_eq!(editor.get_buffer(), "aXYb");
+        }
+
+        /// Visual `"+p` and `"+P` with nothing on the clipboard, which is
+        /// also how an unreadable clipboard reads: vim refuses the paste
+        /// (E353) instead of deleting the selection it would have replaced.
+        #[rstest]
+        #[case::after(EditCommand::PasteCutBufferAfter)]
+        #[case::before(EditCommand::PasteCutBufferBefore)]
+        fn a_paste_of_an_empty_clipboard_keeps_the_selected_text(#[case] paste: EditCommand) {
+            let mut editor = vi_editor("foo bar");
+            editor.line_buffer.set_cursor(Cursor::new(4, 7));
+            editor.cut_buffer.set("reg", Granularity::CharWise);
+
+            run_on_system(&mut editor, paste);
+
+            assert_eq!(editor.get_buffer(), "foo bar");
+            assert_eq!(editor.cut_buffer.get().0, "reg");
+        }
+
+        /// Another program may have put `\r\n` or a lone `\r` on the
+        /// clipboard. `"+p` and `"+P` take them as `\n`, like helix `Space p`
+        /// and a bracketed paste.
+        #[rstest]
+        #[case::after(EditCommand::PasteCutBufferAfter, "aX\nY\nZb")]
+        #[case::before(EditCommand::PasteCutBufferBefore, "X\nY\nZab")]
+        fn a_paste_normalises_the_line_endings_of_the_clipboard(
+            #[case] paste: EditCommand,
+            #[case] expected: &str,
+        ) {
+            let mut editor = vi_editor("ab");
+            editor
+                .system_clipboard
+                .set("X\r\nY\rZ", Granularity::CharWise);
+
+            run_on_system(&mut editor, paste);
+
+            assert_eq!(editor.get_buffer(), expected);
+            // The clipboard itself is not rewritten.
+            assert_eq!(editor.system_clipboard.get().0, "X\r\nY\rZ");
+        }
+
+        /// A line copied in another program arrives without a type. Vim
+        /// takes text that ends in a line ending as lines, so `"+p` puts it
+        /// below the current line and `"+P` above it.
+        #[rstest]
+        #[case::after(EditCommand::PasteCutBufferAfter, "ab\nX\ncd")]
+        #[case::before(EditCommand::PasteCutBufferBefore, "X\nab\ncd")]
+        #[case::crlf(EditCommand::PasteCutBufferAfter, "ab\nX\ncd")]
+        fn a_paste_of_foreign_text_ending_in_a_line_ending_is_linewise(
+            #[case] paste: EditCommand,
+            #[case] expected: &str,
+        ) {
+            let mut editor = vi_editor("ab\ncd");
+            editor.system_clipboard.set("X\r\n", Granularity::CharWise);
+
+            run_on_system(&mut editor, paste);
+
+            assert_eq!(editor.get_buffer(), expected);
+        }
+
+        /// Visual `"+p`: the paste that replaces a selection.
+        #[test]
+        fn a_paste_over_a_selection_normalises_line_endings() {
+            let mut editor = vi_editor("foo bar");
+            editor.line_buffer.set_cursor(Cursor::new(4, 7));
+            editor.system_clipboard.set("X\r\nY", Granularity::CharWise);
+
+            run_on_system(&mut editor, EditCommand::PasteCutBufferAfter);
+
+            assert_eq!(editor.get_buffer(), "foo X\nY");
+        }
+
+        /// The plain cut buffer only ever holds text cut from the buffer, and
+        /// a round trip must hand it back unchanged.
+        #[test]
+        fn a_plain_paste_keeps_the_line_endings_of_the_cut_buffer() {
+            let mut editor = vi_editor("ab");
+            editor.cut_buffer.set("X\r\nY", Granularity::CharWise);
+
+            editor.run_edit_command(&EditCommand::PasteCutBufferAfter);
+
+            assert_eq!(editor.get_buffer(), "aX\r\nYb");
+        }
+
+        /// `Ctrl-Shift-v` refuses an empty clipboard the way `"+P` does.
+        #[test]
+        fn paste_system_of_an_empty_clipboard_keeps_the_selected_text() {
+            let mut editor = vi_editor("foo bar");
+            editor.line_buffer.set_cursor(Cursor::new(4, 7));
+
+            editor.run_edit_command(&EditCommand::PasteSystem);
+
+            assert_eq!(editor.get_buffer(), "foo bar");
+        }
+
+        /// `"+yy` marks the clipboard linewise for `"+p`. `Ctrl-Shift-v` is
+        /// the paste of the insert modes and puts text where the caret is,
+        /// not on a line above it.
+        #[test]
+        fn paste_system_after_a_yanked_line_pastes_at_the_caret() {
+            let mut editor = vi_editor("foo\nbar");
+            run_on_system(&mut editor, yank_line());
+            let yanked = editor.system_clipboard.get().0;
+            editor.line_buffer.set_cursor(Cursor::point(5));
+
+            editor.run_edit_command(&EditCommand::PasteSystem);
+
+            assert_eq!(editor.get_buffer(), format!("foo\nb{yanked}ar"));
+        }
+
+        #[test]
+        fn paste_system_normalises_the_line_endings_of_the_clipboard() {
+            let mut editor = vi_editor("ab");
+            editor
+                .system_clipboard
+                .set("X\r\nY\rZ", Granularity::CharWise);
+            editor.line_buffer.set_cursor(Cursor::point(1));
+
+            editor.run_edit_command(&EditCommand::PasteSystem);
+
+            assert_eq!(editor.get_buffer(), "aX\nY\nZb");
+        }
     }
 
-    #[test]
-    fn test_cut_inside_quotes() {
-        let mut editor = editor_with("foo\"bar\"baz");
-        editor.move_to_position(5, false); // Move inside quotes
-        editor.cut_inside_pair('"', '"');
-        assert_eq!(editor.get_buffer(), "foo\"\"baz");
-        assert_eq!(editor.insertion_point(), 4);
-        assert_eq!(editor.cut_buffer.get().0, "bar");
+    /// The `"+` register typed as key events: [`Vi`] lowers each key and the
+    /// editor runs what comes out, the way the engine does between two paints.
+    #[cfg(feature = "system_clipboard")]
+    mod typed_system_register {
+        use super::*;
+        use crate::{EditMode, ReedlineEvent, ReedlineRawEvent, Vi};
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        use pretty_assertions::assert_eq;
 
-        // Test with cursor outside quotes
-        let mut editor = editor_with("foo\"bar\"baz");
-        editor.move_to_position(0, false);
-        editor.cut_inside_pair('"', '"');
-        assert_eq!(editor.get_buffer(), "foo\"\"baz");
-        assert_eq!(editor.insertion_point(), 4);
-        assert_eq!(editor.cut_buffer.get().0, "bar");
+        struct Typed {
+            vi: Vi,
+            editor: Editor,
+        }
 
-        // Test with no matching quotes
-        let mut editor = editor_with("foo bar baz");
-        editor.move_to_position(4, false);
-        editor.cut_inside_pair('"', '"');
-        assert_eq!(editor.get_buffer(), "foo bar baz");
-        assert_eq!(editor.insertion_point(), 4);
+        impl Typed {
+            /// Vi normal mode at the start of `buffer`, with `clipboard` on a
+            /// stand-in for the system clipboard.
+            fn new(buffer: &str, clipboard: &str) -> Self {
+                let editor = with_local_system_clipboard(editor_with(buffer), clipboard);
+                let mut typed = Self {
+                    vi: Vi::default(),
+                    editor,
+                };
+                typed.esc();
+                typed.editor.move_to_position(0, false);
+                typed.editor.commit_cursor();
+                typed
+            }
+
+            fn press(&mut self, code: KeyCode, modifiers: KeyModifiers) {
+                let raw =
+                    ReedlineRawEvent::try_from(Event::Key(KeyEvent::new(code, modifiers))).unwrap();
+                let event = self.vi.parse_event(raw);
+                self.editor.sync_edit_mode(self.vi.edit_mode());
+                self.run(event);
+                self.editor.set_edit_mode(self.vi.edit_mode());
+            }
+
+            /// Type `keys` one character at a time, an uppercase letter with
+            /// `Shift` held as a terminal reports it.
+            fn keys(&mut self, keys: &str) {
+                for c in keys.chars() {
+                    let modifiers = if c.is_ascii_uppercase() {
+                        KeyModifiers::SHIFT
+                    } else {
+                        KeyModifiers::NONE
+                    };
+                    self.press(KeyCode::Char(c), modifiers);
+                }
+            }
+
+            fn esc(&mut self) {
+                self.press(KeyCode::Esc, KeyModifiers::NONE);
+            }
+
+            /// The part of the engine's event handling these tests need.
+            fn run(&mut self, event: ReedlineEvent) {
+                match event {
+                    ReedlineEvent::Edit(commands) => {
+                        for command in &commands {
+                            self.editor.run_edit_command(command);
+                        }
+                    }
+                    ReedlineEvent::Multiple(events) => {
+                        for event in events {
+                            self.run(event);
+                        }
+                    }
+                    ReedlineEvent::Esc => self.editor.clear_selection(),
+                    _ => {}
+                }
+            }
+
+            fn mode(&self) -> PromptEditMode {
+                self.vi.edit_mode()
+            }
+
+            fn clipboard(&mut self) -> String {
+                self.editor.system_clipboard.get().0
+            }
+
+            fn cut_buffer(&mut self) -> String {
+                self.editor.cut_buffer.get().0
+            }
+        }
+
+        const NORMAL: PromptEditMode = PromptEditMode::Vi(PromptViMode::Normal);
+        const VISUAL: PromptEditMode = PromptEditMode::Vi(PromptViMode::Visual);
+
+        /// `foo bar` with `bar` selected in visual mode.
+        fn bar_selected(clipboard: &str) -> Typed {
+            let mut typed = Typed::new("foo bar", clipboard);
+            typed.keys("wve");
+            assert_eq!(typed.mode(), VISUAL);
+            assert_eq!(typed.editor.get_selection(), Some((4, 7)));
+            typed
+        }
+
+        #[rstest]
+        #[case::plus("\"+y")]
+        #[case::star("\"*y")]
+        fn a_visual_yank_copies_the_selection_to_the_clipboard(#[case] keys: &str) {
+            let mut typed = bar_selected("old");
+
+            typed.keys(keys);
+
+            assert_eq!(typed.clipboard(), "bar");
+            assert_eq!(typed.cut_buffer(), "bar");
+            assert_eq!(typed.editor.get_buffer(), "foo bar");
+            assert_eq!(typed.mode(), NORMAL);
+        }
+
+        #[rstest]
+        #[case::d("\"+d")]
+        #[case::x("\"+x")]
+        fn a_visual_delete_cuts_the_selection_to_the_clipboard(#[case] keys: &str) {
+            let mut typed = bar_selected("old");
+
+            typed.keys(keys);
+
+            assert_eq!(typed.clipboard(), "bar");
+            assert_eq!(typed.cut_buffer(), "bar");
+            assert_eq!(typed.editor.get_buffer(), "foo ");
+            assert_eq!(typed.mode(), NORMAL);
+        }
+
+        #[rstest]
+        #[case::after("\"+p")]
+        #[case::before("\"+P")]
+        #[case::star("\"*p")]
+        fn a_visual_paste_replaces_the_selection_by_the_clipboard(#[case] keys: &str) {
+            let mut typed = bar_selected("X\r\nY");
+            typed.editor.cut_buffer.set("reg", Granularity::CharWise);
+
+            typed.keys(keys);
+
+            assert_eq!(typed.editor.get_buffer(), "foo X\nY");
+            assert_eq!(typed.clipboard(), "X\r\nY");
+            assert_eq!(typed.cut_buffer(), "reg");
+        }
+
+        #[rstest]
+        #[case::after("\"+p")]
+        #[case::before("\"+P")]
+        fn a_visual_paste_of_an_empty_clipboard_keeps_the_selected_text(#[case] keys: &str) {
+            let mut typed = bar_selected("");
+
+            typed.keys(keys);
+
+            assert_eq!(typed.editor.get_buffer(), "foo bar");
+        }
+
+        /// `Esc` after `"` or `"+` drops the prefix: the next key is a plain
+        /// command on the cut buffer, not a register name or a clipboard cut.
+        #[rstest]
+        #[case::after_the_quote("\"")]
+        #[case::after_the_register("\"+")]
+        #[case::after_a_count_and_the_register("2\"+")]
+        fn esc_drops_a_half_typed_register(#[case] prefix: &str) {
+            let mut typed = Typed::new("+abc", "keep");
+
+            typed.keys(prefix);
+            typed.esc();
+            typed.keys("x");
+
+            assert_eq!(typed.editor.get_buffer(), "abc");
+            assert_eq!(typed.cut_buffer(), "+");
+            assert_eq!(typed.clipboard(), "keep");
+            assert_eq!(typed.mode(), NORMAL);
+        }
+
+        /// A count makes one cut of the whole counted text, as in vim, rather
+        /// than a run of cuts that each replace the clipboard.
+        #[rstest]
+        #[case::count_after_the_prefix("abcdef", "\"+3x", "abc", "def")]
+        #[case::count_before_the_prefix("abcdef", "3\"+x", "abc", "def")]
+        #[case::count_on_both_sides("abcdef", "2\"+2x", "abcd", "ef")]
+        #[case::words("one two three four", "\"+3dw", "one two three ", "four")]
+        #[case::words_counted_first("one two three four", "3\"+dw", "one two three ", "four")]
+        #[case::words_counted_on_the_motion(
+            "one two three four",
+            "\"+d3w",
+            "one two three ",
+            "four"
+        )]
+        #[case::chars_to_the_left("abcdef", "$\"+3X", "cde", "abf")]
+        #[case::words_to_the_left("ab cd ef", "$\"+2db", "cd e", "ab f")]
+        #[case::lines("a\nb\nc", "\"+2dd", "a\nb\n", "c")]
+        #[case::a_change("one two three four", "\"+2cw", "one two", " three four")]
+        fn a_counted_cut_puts_all_of_it_on_the_clipboard(
+            #[case] buffer: &str,
+            #[case] keys: &str,
+            #[case] clipboard: &str,
+            #[case] rest: &str,
+        ) {
+            let mut typed = Typed::new(buffer, "old");
+
+            typed.keys(keys);
+
+            assert_eq!(typed.clipboard(), clipboard);
+            assert_eq!(typed.cut_buffer(), clipboard);
+            assert_eq!(typed.editor.get_buffer(), rest);
+        }
+
+        /// The last line of the buffer is cut without a terminator, which
+        /// must not glue it to the line gathered before it.
+        #[test]
+        fn counted_lines_are_gathered_as_lines_up_to_the_last_one() {
+            let mut typed = Typed::new("a\nb\nc", "old");
+            typed.editor.move_to_position(2, false);
+            typed.editor.commit_cursor();
+
+            typed.keys("\"+2dd");
+
+            assert_eq!(
+                typed.editor.system_clipboard.get(),
+                ("b\nc\n".to_string(), Granularity::LineWise)
+            );
+            assert_eq!(typed.editor.get_buffer(), "a");
+
+            typed.keys("\"+p");
+            assert_eq!(typed.editor.get_buffer(), "a\nb\nc");
+        }
+
+        #[rstest]
+        #[case::to_a_found_char("a b c d", 0, "\"+2dfb", "a b", " c d")]
+        #[case::back_to_a_found_char("a b c d", 6, "\"+2dFb", "b c ", "a d")]
+        fn a_counted_find_is_gathered_in_line_order(
+            #[case] buffer: &str,
+            #[case] at: usize,
+            #[case] keys: &str,
+            #[case] clipboard: &str,
+            #[case] rest: &str,
+        ) {
+            let mut typed = Typed::new(buffer, "old");
+            typed.editor.move_to_position(at, false);
+            typed.editor.commit_cursor();
+
+            typed.keys(keys);
+
+            assert_eq!(typed.clipboard(), clipboard);
+            assert_eq!(typed.editor.get_buffer(), rest);
+        }
+
+        /// The count is one cut, two sequences are two: the second replaces
+        /// what the first put on the clipboard.
+        #[test]
+        fn a_second_sequence_replaces_the_clipboard() {
+            let mut typed = Typed::new("abcdef", "old");
+
+            typed.keys("\"+x\"+x");
+
+            assert_eq!(typed.clipboard(), "b");
+            assert_eq!(typed.editor.get_buffer(), "cdef");
+        }
+
+        #[test]
+        fn dot_repeats_a_counted_cut_as_one_cut() {
+            let mut typed = Typed::new("abcdef", "old");
+
+            typed.keys("\"+3x.");
+
+            assert_eq!(typed.clipboard(), "def");
+            assert_eq!(typed.editor.get_buffer(), "");
+        }
+
+        #[test]
+        fn a_counted_paste_reads_the_clipboard_every_time() {
+            let mut typed = Typed::new("ab", "XY");
+            typed.editor.cut_buffer.set("reg", Granularity::CharWise);
+
+            typed.keys("\"+3p");
+
+            assert_eq!(typed.editor.get_buffer(), "aXYbXYXY");
+            assert_eq!(typed.clipboard(), "XY");
+            assert_eq!(typed.cut_buffer(), "reg");
+        }
+
+        /// A count does not widen a yank yet, with or without a register:
+        /// every repeat copies the same line. The clipboard must hold it
+        /// once, not once per repeat.
+        #[test]
+        fn a_counted_yank_keeps_one_copy() {
+            let mut typed = Typed::new("a\nb\nc", "old");
+
+            typed.keys("\"+3yy");
+
+            assert_eq!(typed.clipboard(), "a\n");
+            assert_eq!(typed.editor.get_buffer(), "a\nb\nc");
+        }
     }
 
-    #[test]
-    fn test_cut_inside_nested() {
-        let mut editor = editor_with("foo(bar(baz)qux)quux");
-        editor.move_to_position(8, false); // Move inside inner brackets
-        editor.cut_inside_pair('(', ')');
-        assert_eq!(editor.get_buffer(), "foo(bar()qux)quux");
-        assert_eq!(editor.insertion_point(), 8);
-        assert_eq!(editor.cut_buffer.get().0, "baz");
+    /// [`EditCommand::Repeat`] on the plain cut buffer.
+    mod repeat {
+        use super::*;
+        use pretty_assertions::assert_eq;
 
-        editor.move_to_position(4, false); // Move inside outer brackets
-        editor.cut_inside_pair('(', ')');
-        assert_eq!(editor.get_buffer(), "foo()quux");
-        assert_eq!(editor.insertion_point(), 4);
-        assert_eq!(editor.cut_buffer.get().0, "bar()qux");
-    }
+        fn repeat(count: usize, command: EditCommand) -> EditCommand {
+            EditCommand::Repeat {
+                count,
+                command: Box::new(command),
+            }
+        }
 
-    #[test]
-    fn test_yank_inside_brackets() {
-        let mut editor = editor_with("foo(bar)baz");
-        editor.move_to_position(5, false); // Move inside brackets
-        editor.copy_inside_pair('(', ')');
-        assert_eq!(editor.get_buffer(), "foo(bar)baz"); // Buffer shouldn't change
-        assert_eq!(editor.insertion_point(), 5); // Cursor should return to original position
+        /// Vi normal mode on `abcdef` with the cursor on byte `at`.
+        fn editor_at(at: usize) -> Editor {
+            let mut editor = vi_editor("abcdef", PromptViMode::Normal);
+            editor.move_to_position(at, false);
+            editor.commit_cursor();
+            editor.cut_buffer.set("reg", Granularity::CharWise);
+            editor
+        }
 
-        // Test yanked content by pasting
-        editor.paste_cut_buffer();
-        assert_eq!(editor.get_buffer(), "foo(bbarar)baz");
+        #[rstest]
+        #[case::forward(0, EditCommand::CutChar, "abc", "def")]
+        #[case::backward(5, EditCommand::CutCharLeft, "cde", "abf")]
+        fn the_pieces_are_gathered_in_line_order(
+            #[case] at: usize,
+            #[case] command: EditCommand,
+            #[case] cut: &str,
+            #[case] rest: &str,
+        ) {
+            let mut editor = editor_at(at);
 
-        // Test with cursor outside brackets
-        let mut editor = editor_with("foo(bar)baz");
-        editor.move_to_position(0, false);
-        editor.copy_inside_pair('(', ')');
-        assert_eq!(editor.get_buffer(), "foo(bar)baz");
-        assert_eq!(editor.insertion_point(), 0);
-    }
+            let status = editor.run_edit_command(&repeat(3, command));
 
-    #[test]
-    fn test_yank_inside_quotes() {
-        let mut editor = editor_with("foo\"bar\"baz");
-        editor.move_to_position(5, false); // Move inside quotes
-        editor.copy_inside_pair('"', '"');
-        assert_eq!(editor.get_buffer(), "foo\"bar\"baz"); // Buffer shouldn't change
-        assert_eq!(editor.insertion_point(), 5); // Cursor should return to original position
-        assert_eq!(editor.cut_buffer.get().0, "bar");
+            assert_eq!(status, EditCommandStatus::Applied);
+            assert_eq!(editor.cut_buffer.get().0, cut);
+            assert_eq!(editor.get_buffer(), rest);
+        }
 
-        // Test with no matching quotes
-        let mut editor = editor_with("foo bar baz");
-        editor.move_to_position(4, false);
-        editor.copy_inside_pair('"', '"');
-        assert_eq!(editor.get_buffer(), "foo bar baz");
-        assert_eq!(editor.insertion_point(), 4);
-        assert_eq!(editor.cut_buffer.get().0, "");
-    }
+        #[rstest]
+        #[case::nothing_to_cut(0, repeat(3, EditCommand::CutCharLeft))]
+        #[case::a_motion(0, repeat(3, EditCommand::MoveRight { select: false }))]
+        #[case::no_runs(0, repeat(0, EditCommand::CutChar))]
+        fn a_run_that_cuts_nothing_keeps_the_cut_buffer(
+            #[case] at: usize,
+            #[case] command: EditCommand,
+        ) {
+            let mut editor = editor_at(at);
 
-    #[test]
-    fn test_yank_inside_nested() {
-        let mut editor = editor_with("foo(bar(baz)qux)quux");
-        editor.move_to_position(8, false); // Move inside inner brackets
-        editor.copy_inside_pair('(', ')');
-        assert_eq!(editor.get_buffer(), "foo(bar(baz)qux)quux"); // Buffer shouldn't change
-        assert_eq!(editor.insertion_point(), 8);
-        assert_eq!(editor.cut_buffer.get().0, "baz");
+            editor.run_edit_command(&command);
 
-        // Test yanked content by pasting
-        editor.paste_cut_buffer();
-        assert_eq!(editor.get_buffer(), "foo(bar(bazbaz)qux)quux");
+            assert_eq!(editor.cut_buffer.get().0, "reg");
+            assert_eq!(editor.get_buffer(), "abcdef");
+        }
 
-        editor.move_to_position(4, false); // Move inside outer brackets
-        editor.copy_inside_pair('(', ')');
-        assert_eq!(editor.get_buffer(), "foo(bar(bazbaz)qux)quux");
-        assert_eq!(editor.insertion_point(), 4);
-        assert_eq!(editor.cut_buffer.get().0, "bar(bazbaz)qux");
+        #[test]
+        fn a_copy_is_kept_once() {
+            let mut editor = editor_at(0);
+
+            editor.run_edit_command(&repeat(3, EditCommand::CopyRight));
+
+            assert_eq!(editor.cut_buffer.get().0, "a");
+        }
+
+        #[test]
+        fn a_paste_reads_the_cut_buffer_on_every_run() {
+            let mut editor = editor_at(0);
+
+            editor.run_edit_command(&repeat(2, EditCommand::PasteCutBufferBefore));
+
+            assert_eq!(editor.get_buffer(), "regregabcdef");
+            assert_eq!(editor.cut_buffer.get().0, "reg");
+        }
     }
 
     #[test]
@@ -3890,6 +4831,7 @@ mod test {
         editor.cut_text_object(TextObject {
             scope: TextObjectScope::Inner,
             object_type: TextObjectType::Word,
+            ..Default::default()
         });
         assert_eq!(editor.get_buffer(), expected_buffer);
         assert_eq!(editor.insertion_point(), expected_cursor);
@@ -3910,6 +4852,7 @@ mod test {
         editor.copy_text_object(TextObject {
             scope: TextObjectScope::Inner,
             object_type: TextObjectType::Word,
+            ..Default::default()
         });
         assert_eq!(editor.get_buffer(), input); // Buffer shouldn't change
         assert_eq!(editor.insertion_point(), cursor_pos); // Cursor should return to original position
@@ -3942,6 +4885,7 @@ mod test {
         editor.cut_text_object(TextObject {
             scope: TextObjectScope::Around,
             object_type: TextObjectType::Word,
+            ..Default::default()
         });
         assert_eq!(editor.get_buffer(), expected_buffer);
         assert_eq!(editor.insertion_point(), expected_cursor);
@@ -3962,6 +4906,7 @@ mod test {
         editor.copy_text_object(TextObject {
             scope: TextObjectScope::Around,
             object_type: TextObjectType::Word,
+            ..Default::default()
         });
         assert_eq!(editor.get_buffer(), input); // Buffer shouldn't change
         assert_eq!(editor.insertion_point(), cursor_pos); // Cursor should return to original position
@@ -3985,6 +4930,7 @@ mod test {
         editor.cut_text_object(TextObject {
             scope: TextObjectScope::Inner,
             object_type: TextObjectType::BigWord,
+            ..Default::default()
         });
 
         assert_eq!(editor.get_buffer(), expected_buffer);
@@ -4010,6 +4956,7 @@ mod test {
         editor.cut_text_object(TextObject {
             scope: TextObjectScope::Inner,
             object_type: TextObjectType::Word,
+            ..Default::default()
         });
         assert_eq!(editor.get_buffer(), expected_buffer);
         assert_eq!(editor.insertion_point(), expected_cursor);
@@ -4041,10 +4988,10 @@ mod test {
     }
 
     #[rstest]
-    #[case("hello-world test", 2, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Word }, "-world test", "hello")] // small word gets just "hello"
-    #[case("hello-world test", 2, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::BigWord }, " test", "hello-world")] // big word gets "hello-word"
-    #[case("test@example.com", 6, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Word }, "test@", "example.com")] // small word in email (UAX#29 extends across punct)
-    #[case("test@example.com", 6, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::BigWord }, "", "test@example.com")] // big word gets entire email
+    #[case("hello-world test", 2, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Word, ..Default::default() }, "-world test", "hello")] // small word gets just "hello"
+    #[case("hello-world test", 2, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::BigWord, ..Default::default() }, " test", "hello-world")] // big word gets "hello-word"
+    #[case("test@example.com", 6, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Word, ..Default::default() }, "test@", "example.com")] // small word in email (UAX#29 extends across punct)
+    #[case("test@example.com", 6, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::BigWord, ..Default::default() }, "", "test@example.com")] // big word gets entire email
     fn test_word_vs_big_word_comparison(
         #[case] input: &str,
         #[case] cursor_pos: usize,
@@ -4079,6 +5026,7 @@ mod test {
         editor.cut_text_object(TextObject {
             scope: TextObjectScope::Inner,
             object_type: TextObjectType::Word,
+            ..Default::default()
         });
         assert_eq!(editor.cut_buffer.get().0, expected_cut);
     }
@@ -4102,6 +5050,7 @@ mod test {
         editor.cut_text_object(TextObject {
             scope: TextObjectScope::Around,
             object_type: TextObjectType::Word,
+            ..Default::default()
         });
         assert_eq!(editor.cut_buffer.get().0, expected_cut);
     }
@@ -4115,6 +5064,7 @@ mod test {
         editor.cut_text_object(TextObject {
             scope: TextObjectScope::Inner,
             object_type: TextObjectType::Word,
+            ..Default::default()
         }); // Cut the emoji
 
         assert!(editor.line_buffer.is_valid()); // Should not panic or be invalid
@@ -4122,19 +5072,19 @@ mod test {
 
     #[rstest]
     // Test operations when cursor is IN WHITESPACE (middle of spaces)
-    #[case("hello world test", 5, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Word }, "helloworld test", 5, " ")] // single space
-    #[case("hello  world", 6, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Word }, "helloworld", 5, "  ")] // multiple spaces, cursor on second
-    #[case("hello   world", 7, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Word }, "helloworld", 5, "   ")] // multiple spaces, cursor on middle
-    #[case("   hello", 1, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Word }, "hello", 0, "   ")] // leading spaces, cursor on middle
-    #[case("hello   ", 7, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Word }, "hello", 5, "   ")] // trailing spaces, cursor on middle
-    #[case("hello\tworld", 5, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Word }, "helloworld", 5, "\t")] // tab character
-    #[case("hello\nworld", 5, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Word }, "helloworld", 5, "\n")] // newline character
-    #[case("hello world test", 5, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::BigWord }, "helloworld test", 5, " ")] // single space (big word)
-    #[case("hello  world", 6, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::BigWord }, "helloworld", 5, "  ")] // multiple spaces (big word)
-    #[case("  ", 0, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Word }, "", 0, "  ")] // only whitespace at start
-    #[case("  ", 1, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Word }, "", 0, "  ")] // only whitespace at end
-    #[case("hello  ", 5, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Word }, "hello", 5, "  ")] // trailing whitespace at string end
-    #[case("  hello", 0, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Word }, "hello", 0, "  ")] // leading whitespace at string start
+    #[case("hello world test", 5, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Word, ..Default::default() }, "helloworld test", 5, " ")] // single space
+    #[case("hello  world", 6, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Word, ..Default::default() }, "helloworld", 5, "  ")] // multiple spaces, cursor on second
+    #[case("hello   world", 7, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Word, ..Default::default() }, "helloworld", 5, "   ")] // multiple spaces, cursor on middle
+    #[case("   hello", 1, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Word, ..Default::default() }, "hello", 0, "   ")] // leading spaces, cursor on middle
+    #[case("hello   ", 7, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Word, ..Default::default() }, "hello", 5, "   ")] // trailing spaces, cursor on middle
+    #[case("hello\tworld", 5, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Word, ..Default::default() }, "helloworld", 5, "\t")] // tab character
+    #[case("hello\nworld", 5, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Word, ..Default::default() }, "helloworld", 5, "\n")] // newline character
+    #[case("hello world test", 5, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::BigWord, ..Default::default() }, "helloworld test", 5, " ")] // single space (big word)
+    #[case("hello  world", 6, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::BigWord, ..Default::default() }, "helloworld", 5, "  ")] // multiple spaces (big word)
+    #[case("  ", 0, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Word, ..Default::default() }, "", 0, "  ")] // only whitespace at start
+    #[case("  ", 1, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Word, ..Default::default() }, "", 0, "  ")] // only whitespace at end
+    #[case("hello  ", 5, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Word, ..Default::default() }, "hello", 5, "  ")] // trailing whitespace at string end
+    #[case("  hello", 0, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Word, ..Default::default() }, "hello", 0, "  ")] // leading whitespace at string start
     fn test_text_object_in_whitespace(
         #[case] input: &str,
         #[case] cursor_pos: usize,
@@ -4154,19 +5104,19 @@ mod test {
     #[rstest]
     // Test text object jumping behavior in various scenarios
     // Cursor inside empty pairs should operate on current pair (cursor stays, nothing cut)
-    #[case(r#"foo()bar"#, 4, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Brackets }, "foo()bar", 4, "")] // inside empty brackets
-    #[case(r#"foo""bar"#, 4, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Quote }, "foo\"\"bar", 4, "")] // inside empty quotes
+    #[case(r#"foo()bar"#, 4, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Brackets(TextObjectBracket::All), ..Default::default() }, "foo()bar", 4, "")] // inside empty brackets
+    #[case(r#"foo""bar"#, 4, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Quotes(TextObjectQuote::All), ..Default::default() }, "foo\"\"bar", 4, "")] // inside empty quotes
     // Cursor outside pairs should jump to next pair (even if empty)
-    #[case(r#"foo ()bar"#, 2, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Brackets }, "foo ()bar", 5, "")] // jump to empty brackets
-    #[case(r#"foo ""bar"#, 2, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Quote }, "foo \"\"bar", 5, "")] // jump to empty quote
-    #[case(r#"foo (content)bar"#, 2, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Brackets }, "foo ()bar", 5, "content")] // jump to non-empty brackets
-    #[case(r#"foo "content"bar"#, 2, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Quote }, "foo \"\"bar", 5, "content")] // jump to non-empty quotes
+    #[case(r#"foo ()bar"#, 2, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Brackets(TextObjectBracket::All), ..Default::default() }, "foo ()bar", 5, "")] // jump to empty brackets
+    #[case(r#"foo ""bar"#, 2, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Quotes(TextObjectQuote::All), ..Default::default() }, "foo \"\"bar", 5, "")] // jump to empty quote
+    #[case(r#"foo (content)bar"#, 2, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Brackets(TextObjectBracket::All), ..Default::default() }, "foo ()bar", 5, "content")] // jump to non-empty brackets
+    #[case(r#"foo "content"bar"#, 2, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Quotes(TextObjectQuote::All), ..Default::default() }, "foo \"\"bar", 5, "content")] // jump to non-empty quotes
     // Cursor between pairs should jump to next pair
-    #[case(r#"(first) (second)"#, 8, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Brackets }, "(first) ()", 9, "second")] // between brackets
-    #[case(r#""first" "second""#, 8, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Quote }, "\"first\"\"second\"", 7, " ")] // between quotes
+    #[case(r#"(first) (second)"#, 8, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Brackets(TextObjectBracket::All), ..Default::default() }, "(first) ()", 9, "second")] // between brackets
+    #[case(r#""first" "second""#, 8, TextObject { scope: TextObjectScope::Inner, object_type: TextObjectType::Quotes(TextObjectQuote::All), ..Default::default() }, "\"first\" \"\"", 9, "second")] // on a string's opening quote
     // Around scope should include the pair characters
-    #[case(r#"foo (bar)"#, 2, TextObject { scope: TextObjectScope::Around, object_type: TextObjectType::Brackets }, "foo ", 4, "(bar)")] // around includes parentheses
-    #[case(r#"foo "bar""#, 2, TextObject { scope: TextObjectScope::Around, object_type: TextObjectType::Quote }, "foo ", 4, "\"bar\"")] // around includes quotes
+    #[case(r#"foo (bar)"#, 2, TextObject { scope: TextObjectScope::Around, object_type: TextObjectType::Brackets(TextObjectBracket::All), ..Default::default() }, "foo ", 4, "(bar)")] // around includes parentheses
+    #[case(r#"foo "bar""#, 2, TextObject { scope: TextObjectScope::Around, object_type: TextObjectType::Quotes(TextObjectQuote::All), ..Default::default() }, "foo ", 4, "\"bar\"")] // around includes quotes
     fn test_text_object_jumping_behavior(
         #[case] input: &str,
         #[case] cursor_pos: usize,
@@ -4185,74 +5135,132 @@ mod test {
 
     #[rstest]
     // Test bracket_text_object_range with Inner scope - just the content inside brackets
-    #[case("foo(bar)baz", 5, TextObjectScope::Inner, Some(4..7))] // cursor inside brackets
-    #[case("foo[bar]baz", 5, TextObjectScope::Inner, Some(4..7))] // square brackets
-    #[case("foo{bar}baz", 5, TextObjectScope::Inner, Some(4..7))] // square brackets
-    #[case("foo()bar", 4, TextObjectScope::Inner, Some(4..4))] // empty brackets
-    #[case("(nested[inner]outer)", 8, TextObjectScope::Inner, Some(8..13))] // nested, innermost
-    #[case("(nested[mixed{inner}brackets]outer)", 8, TextObjectScope::Inner, Some(8..28))] // nested, innermost
-    #[case("next(nested[mixed{inner}brackets]outer)", 0, TextObjectScope::Inner, Some(5..38))] // next nested mixed
-    #[case("foo (bar)baz", 0, TextObjectScope::Inner, Some(5..8))] // next pair from line start
-    #[case("    (bar)baz", 1, TextObjectScope::Inner, Some(5..8))] // next pair from whitespace
-    #[case("foo(bar)baz", 2, TextObjectScope::Inner, Some(4..7))] // next pair from word
-    #[case("foo(bar\nbaz)qux", 8, TextObjectScope::Inner, Some(4..11))] // multi-line brackets
-    #[case("foo\n(bar\nbaz)qux", 0, TextObjectScope::Inner, Some(5..12))] // next multi-line brackets
-    #[case("foo\n(bar\nbaz)qux", 3, TextObjectScope::Around, Some(4..13))] // next multi-line brackets
-    #[case("{hello}", 3, TextObjectScope::Around, Some(0..7))] // includes curly brackets
-    #[case("foo()bar", 4, TextObjectScope::Around, Some(3..5))] // around empty brackets
-    #[case("(nested(inner)outer)", 8, TextObjectScope::Around, Some(7..14))] // nested around includes delimiters
-    #[case("start(nested(inner)outer)", 2, TextObjectScope::Around, Some(5..25))] // Next outer nested pair
-    #[case("(mixed{nested)brackets", 1, TextObjectScope::Inner, Some(1..13))] // mixed nesting
-    #[case("(unclosed(nested)brackets", 1, TextObjectScope::Inner, Some(10..16))] // unclosed bracket, find next closed
-    #[case("no brackets here", 5, TextObjectScope::Inner, None)] // no brackets found
-    #[case("(unclosed", 1, TextObjectScope::Inner, None)] // unclosed bracket
-    #[case("(mismatched}", 1, TextObjectScope::Inner, None)] // mismatched brackets
+    #[case("foo(bar)baz", 5, TextObjectScope::Inner, TextObjectBracket::All, Some(4..7))] // cursor inside brackets
+    #[case("foo[bar]baz", 5, TextObjectScope::Inner, TextObjectBracket::All, Some(4..7))] // square brackets
+    #[case("foo{bar}baz", 5, TextObjectScope::Inner, TextObjectBracket::All, Some(4..7))] // curly brackets
+    #[case("foo<bar>baz", 5, TextObjectScope::Inner, TextObjectBracket::All, Some(4..7))] // angle brackets
+    #[case("foo(bar)baz", 5, TextObjectScope::Inner, TextObjectBracket::Parenthesis, Some(4..7))] // cursor inside brackets
+    #[case("foo[bar]baz", 5, TextObjectScope::Inner, TextObjectBracket::SquareBracket, Some(4..7))] // square brackets
+    #[case("foo{bar}baz", 5, TextObjectScope::Inner, TextObjectBracket::CurlyBracket, Some(4..7))] // curly brackets
+    #[case("foo<bar>baz", 5, TextObjectScope::Inner, TextObjectBracket::AngleBracket, Some(4..7))] // angle brackets
+    #[case("foo()bar", 4, TextObjectScope::Inner, TextObjectBracket::All, Some(4..4))] // empty brackets
+    #[case("(nested[inner]outer)", 8, TextObjectScope::Inner, TextObjectBracket::All, Some(8..13))] // nested, innermost
+    #[case("(nested[mixed{inner}brackets]outer)", 8, TextObjectScope::Inner, TextObjectBracket::All, Some(8..28))] // nested, innermost
+    #[case("next(nested[mixed{inner}brackets]outer)", 0, TextObjectScope::Inner, TextObjectBracket::All, Some(5..38))] // next nested mixed
+    #[case("foo (bar)baz", 0, TextObjectScope::Inner, TextObjectBracket::All, Some(5..8))] // next pair from line start
+    #[case("    (bar)baz", 1, TextObjectScope::Inner, TextObjectBracket::All, Some(5..8))] // next pair from whitespace
+    #[case("foo(bar)baz", 2, TextObjectScope::Inner, TextObjectBracket::All, Some(4..7))] // next pair from word
+    #[case("foo(bar\nbaz)qux", 8, TextObjectScope::Inner, TextObjectBracket::All, Some(4..11))] // multi-line brackets
+    #[case("foo\n(bar\nbaz)qux", 0, TextObjectScope::Inner, TextObjectBracket::All, Some(5..12))] // next multi-line brackets
+    #[case("foo\n(bar\nbaz)qux", 3, TextObjectScope::Around, TextObjectBracket::All, Some(4..13))] // next multi-line brackets
+    #[case("{hello}", 3, TextObjectScope::Around, TextObjectBracket::All, Some(0..7))] // includes curly brackets
+    #[case("foo()bar", 4, TextObjectScope::Around, TextObjectBracket::All, Some(3..5))] // around empty brackets
+    #[case("(nested(inner)outer)", 8, TextObjectScope::Around, TextObjectBracket::All, Some(7..14))] // nested around includes delimiters
+    #[case("start(nested(inner)outer)", 2, TextObjectScope::Around, TextObjectBracket::All, Some(5..25))] // Next outer nested pair
+    #[case("(mixed{nested)brackets", 1, TextObjectScope::Inner, TextObjectBracket::All, Some(1..13))] // mixed nesting
+    #[case("(unclosed(nested)brackets", 1, TextObjectScope::Inner, TextObjectBracket::All, Some(10..16))] // unclosed bracket, find next closed
+    #[case(
+        "no brackets here",
+        5,
+        TextObjectScope::Inner,
+        TextObjectBracket::All,
+        None
+    )] // no brackets found
+    #[case("(unclosed", 1, TextObjectScope::Inner, TextObjectBracket::All, None)] // unclosed bracket
+    #[case(
+        "(mismatched}",
+        1,
+        TextObjectScope::Inner,
+        TextObjectBracket::All,
+        None
+    )] // mismatched brackets
     fn test_bracket_text_object_range(
         #[case] input: &str,
         #[case] cursor_pos: usize,
         #[case] scope: TextObjectScope,
+        #[case] bracket_type: TextObjectBracket,
         #[case] expected: Option<std::ops::Range<usize>>,
     ) {
         let mut editor = editor_with(input);
         editor.move_to_position(cursor_pos, false);
-        let result = editor.bracket_text_object_range(scope);
+        let result = editor.bracket_text_object_range(scope, bracket_type, true);
         assert_eq!(result, expected);
     }
 
     #[rstest]
     // Test quote_text_object_range with Inner scope - just the content inside quotes
-    #[case(r#"foo"bar"baz"#, 5, TextObjectScope::Inner, Some(4..7))] // cursor inside double quotes
-    #[case("foo'bar'baz", 5, TextObjectScope::Inner, Some(4..7))] // single quotes
-    #[case("foo`bar`baz", 5, TextObjectScope::Inner, Some(4..7))] // backticks
-    #[case(r#"foo""bar"#, 4, TextObjectScope::Inner, Some(4..4))] // empty quotes
-    #[case(r#""nested'inner'outer""#, 8, TextObjectScope::Inner, Some(8..13))] // nested, innermost
-    #[case(r#""nested`mixed'inner'backticks`outer""#, 8, TextObjectScope::Inner, Some(8..29))] // nested, innermost
-    #[case(r#"next"nested'mixed`inner`quotes'outer""#, 0, TextObjectScope::Inner, Some(5..36))] // next nested mixed
-    #[case(r#"foo "bar"baz"#, 0, TextObjectScope::Inner, Some(5..8))] // next pair
-    #[case(r#"foo"bar"baz"#, 2, TextObjectScope::Inner, Some(4..7))] // next from inside word
-    #[case(r#"foo"bar"baz"#, 4, TextObjectScope::Around, Some(3..8))] // around includes quotes
-    #[case(r#"foo"bar"baz"#, 3, TextObjectScope::Around, Some(3..8))] // around on opening quote
-    #[case(r#"foo"bar"baz"#, 2, TextObjectScope::Around, Some(3..8))] // around next quotes
-    #[case(r#"foo""bar"#, 4, TextObjectScope::Around, Some(3..5))] // around empty quotes
-    #[case(r#"foo""bar"#, 1, TextObjectScope::Around, Some(3..5))] // around empty quotes
-    #[case(r#""nested"inner"outer""#, 8, TextObjectScope::Around, Some(7..14))] // nested around includes delimiters
-    #[case(r#"start"nested'inner'outer""#, 2, TextObjectScope::Around, Some(5..25))] // Next outer nested pair
-    #[case("no quotes here", 5, TextObjectScope::Inner, None)] // no quotes found
-    #[case(r#"foo"bar"#, 1, TextObjectScope::Inner, None)] // unclosed quote
-    #[case("foo'bar\nbaz'qux", 5, TextObjectScope::Inner, None)] // quotes don't span multiple lines
-    #[case("foo'bar\nbaz'qux", 0, TextObjectScope::Inner, None)] // quotes don't span multiple lines
-    #[case("foobar\n`baz`qux", 6, TextObjectScope::Inner, None)] // quotes don't span multiple lines
-    #[case("foo\n(bar\nbaz)qux", 0, TextObjectScope::Inner, None)] // next multi-line brackets
-    #[case("foo\n(bar\nbaz)qux", 3, TextObjectScope::Around, None)] // next multi-line brackets
+    #[case(r#"foo"bar"baz"#, 5, TextObjectScope::Inner, TextObjectQuote::All, Some(4..7))] // cursor inside double quotes
+    #[case("foo'bar'baz", 5, TextObjectScope::Inner, TextObjectQuote::All, Some(4..7))] // single quotes
+    #[case("foo`bar`baz", 5, TextObjectScope::Inner, TextObjectQuote::All, Some(4..7))] // backticks
+    #[case(r#"foo"bar"baz"#, 5, TextObjectScope::Inner, TextObjectQuote::DoubleQuote, Some(4..7))] // cursor inside double quotes
+    #[case("foo'bar'baz", 5, TextObjectScope::Inner, TextObjectQuote::SingleQuote, Some(4..7))] // single quotes
+    #[case("foo`bar`baz", 5, TextObjectScope::Inner, TextObjectQuote::Tick, Some(4..7))] // backticks
+    #[case(r#"foo""bar"#, 4, TextObjectScope::Inner, TextObjectQuote::All, Some(4..4))] // empty quotes
+    #[case(r#""nested'inner'outer""#, 8, TextObjectScope::Inner, TextObjectQuote::All, Some(8..13))] // nested, innermost
+    #[case(r#""nested`mixed'inner'backticks`outer""#, 8, TextObjectScope::Inner, TextObjectQuote::All, Some(8..29))] // nested, innermost
+    #[case(r#"next"nested'mixed`inner`quotes'outer""#, 0, TextObjectScope::Inner, TextObjectQuote::All, Some(5..36))] // next nested mixed
+    #[case(r#"foo "bar"baz"#, 0, TextObjectScope::Inner, TextObjectQuote::All, Some(5..8))] // next pair
+    #[case(r#"foo"bar"baz"#, 2, TextObjectScope::Inner, TextObjectQuote::All, Some(4..7))] // next from inside word
+    #[case(r#"foo"bar"baz"#, 4, TextObjectScope::Around, TextObjectQuote::All, Some(3..8))] // around includes quotes
+    #[case(r#"foo"bar"baz"#, 3, TextObjectScope::Around, TextObjectQuote::All, Some(3..8))] // around on opening quote
+    #[case(r#"foo"bar"baz"#, 2, TextObjectScope::Around, TextObjectQuote::All, Some(3..8))] // around next quotes
+    #[case(r#"foo""bar"#, 4, TextObjectScope::Around, TextObjectQuote::All, Some(3..5))] // around empty quotes
+    #[case(r#"foo""bar"#, 1, TextObjectScope::Around, TextObjectQuote::All, Some(3..5))] // around empty quotes
+    #[case(r#""nested"inner"outer""#, 8, TextObjectScope::Around, TextObjectQuote::All, Some(13..20))] // between two strings, the next one: the quotes around `inner` belong to two strings
+    #[case(r#"start"nested'inner'outer""#, 2, TextObjectScope::Around, TextObjectQuote::All, Some(5..25))] // Next outer nested pair
+    #[case(
+        "no quotes here",
+        5,
+        TextObjectScope::Inner,
+        TextObjectQuote::All,
+        None
+    )] // no quotes found
+    #[case(r#"foo"bar"#, 1, TextObjectScope::Inner, TextObjectQuote::All, None)] // unclosed quote
+    #[case(
+        "foo'bar\nbaz'qux",
+        5,
+        TextObjectScope::Inner,
+        TextObjectQuote::All,
+        None
+    )] // quotes don't span multiple lines
+    #[case(
+        "foo'bar\nbaz'qux",
+        0,
+        TextObjectScope::Inner,
+        TextObjectQuote::All,
+        None
+    )] // quotes don't span multiple lines
+    #[case(
+        "foobar\n`baz`qux",
+        6,
+        TextObjectScope::Inner,
+        TextObjectQuote::All,
+        None
+    )] // quotes don't span multiple lines
+    #[case(
+        "foo\n(bar\nbaz)qux",
+        0,
+        TextObjectScope::Inner,
+        TextObjectQuote::All,
+        None
+    )] // next multi-line brackets
+    #[case(
+        "foo\n(bar\nbaz)qux",
+        3,
+        TextObjectScope::Around,
+        TextObjectQuote::All,
+        None
+    )] // next multi-line brackets
     fn test_quote_text_object_range(
         #[case] input: &str,
         #[case] cursor_pos: usize,
         #[case] scope: TextObjectScope,
+        #[case] quote_type: TextObjectQuote,
         #[case] expected: Option<std::ops::Range<usize>>,
     ) {
         let mut editor = editor_with(input);
         editor.line_buffer.set_insertion_point(cursor_pos);
-        let result = editor.quote_text_object_range(scope);
+        let result = editor.quote_text_object_range(scope, quote_type, true);
         assert_eq!(result, expected);
     }
 
@@ -4276,11 +5284,522 @@ mod test {
         let mut editor = editor_with(input);
         editor.move_to_position(cursor_pos, false);
 
-        let bracket_result = editor.bracket_text_object_range(scope);
-        let quote_result = editor.quote_text_object_range(scope);
+        let bracket_result = editor.bracket_text_object_range(scope, TextObjectBracket::All, true);
+        let quote_result = editor.quote_text_object_range(scope, TextObjectQuote::All, true);
 
         assert_eq!(bracket_result, expected_bracket);
         assert_eq!(quote_result, expected_quote);
+    }
+
+    #[rstest]
+    #[case(
+        "",
+        Cursor::new(0, 0),
+        TextObjectType::Quotes(TextObjectQuote::DoubleQuote),
+        "\"\""
+    )] // add text object in an empty buffer
+    #[case(
+        "",
+        Cursor::new(0, 0),
+        TextObjectType::Brackets(TextObjectBracket::CurlyBracket),
+        "{}"
+    )] // add another type of text object in an empty buffer
+    #[case(
+        "text",
+        Cursor::new(0, 4),
+        TextObjectType::Brackets(TextObjectBracket::CurlyBracket),
+        "{text}"
+    )] // add a text object around a word
+    #[case(
+        "text",
+        Cursor::new(0, 1),
+        TextObjectType::Brackets(TextObjectBracket::CurlyBracket),
+        "{t}ext"
+    )] // add a text object around a character
+    #[case("text", Cursor::new(0, 4), TextObjectType::Word, "text")] // Attempting to add a "word" around a word, which won't do anything
+    #[case("text", Cursor::new(0, 4), TextObjectType::BigWord, "text")] // Attempting to add a "big word" around a word, which won't do anything
+    #[case(
+        "text1 text2 text3",
+        Cursor::new(6, 11),
+        TextObjectType::Brackets(TextObjectBracket::CurlyBracket),
+        "text1 {text2} text3"
+    )] // Add a text object around a word in the middle of the buffer
+    #[case(
+        "text1 {text2} text3",
+        Cursor::new(7, 12),
+        TextObjectType::Brackets(TextObjectBracket::CurlyBracket),
+        "text1 {{text2}} text3"
+    )] // Add a new text object around a word inside of the same text object
+    fn test_add_text_object(
+        #[case] input: &str,
+        #[case] cursor: Cursor,
+        #[case] object_type: TextObjectType,
+        #[case] expected_output: &str,
+    ) {
+        let mut editor = editor_with(input);
+        editor.place(cursor);
+
+        editor.run_edit_command(&EditCommand::AddTextObject {
+            text_object: object_type,
+        });
+        let result = editor.get_buffer();
+        assert_eq!(result, expected_output);
+    }
+
+    #[rstest]
+    #[case(
+        "",
+        Cursor::new(0, 0),
+        TextObjectType::Quotes(TextObjectQuote::DoubleQuote),
+        ""
+    )] // remove text object in an empty buffer
+    #[case(
+        "",
+        Cursor::new(0, 0),
+        TextObjectType::Brackets(TextObjectBracket::CurlyBracket),
+        ""
+    )] // remove another type of text object in an empty buffer
+    #[case(
+        "{}",
+        Cursor::new(0, 1),
+        TextObjectType::Brackets(TextObjectBracket::CurlyBracket),
+        ""
+    )] // remove another type of text object in an empty buffer
+    #[case(
+        "{text}",
+        Cursor::new(0, 4),
+        TextObjectType::Brackets(TextObjectBracket::CurlyBracket),
+        "text"
+    )] // remove a text object around a word
+    #[case(
+        "{t}ext",
+        Cursor::new(0, 1),
+        TextObjectType::Brackets(TextObjectBracket::CurlyBracket),
+        "text"
+    )] // remove a text object around a character
+    #[case("{text}", Cursor::new(0, 4), TextObjectType::Word, "{text}")] // Attempting to remove a "word" around a word, which won't do anything
+    #[case("{text}", Cursor::new(0, 4), TextObjectType::BigWord, "{text}")] // Attempting to remove a "big word" around a word, which won't do anything
+    #[case(
+        "text1 {text2} text3",
+        Cursor::new(6, 11),
+        TextObjectType::Brackets(TextObjectBracket::CurlyBracket),
+        "text1 text2 text3"
+    )] // remove a text object around a word in the middle of the buffer
+    #[case(
+        "text1 {{text2}} text3",
+        Cursor::new(7, 12),
+        TextObjectType::Brackets(TextObjectBracket::CurlyBracket),
+        "text1 {text2} text3"
+    )]
+    // remove a new text object around a word inside of the same text object
+    // For the following test, removing a text object may occur only around the cursor head
+    #[case(
+        "text1 {text2} text3",
+        Cursor::new(0, 8),
+        TextObjectType::Brackets(TextObjectBracket::CurlyBracket),
+        "text1 text2 text3"
+    )] // anchor outside (left), head inside
+    #[case(
+        "text1 {text2} text3",
+        Cursor::new(18, 8),
+        TextObjectType::Brackets(TextObjectBracket::CurlyBracket),
+        "text1 text2 text3"
+    )]
+    // anchor outside (right), head inside
+    #[case(
+        "text1 {text2} text3",
+        Cursor::new(0, 2),
+        TextObjectType::Brackets(TextObjectBracket::CurlyBracket),
+        "text1 {text2} text3"
+    )]
+    // anchor outside, head outside (left)
+    #[case(
+        "text1 {text2} text3",
+        Cursor::new(16, 2),
+        TextObjectType::Brackets(TextObjectBracket::CurlyBracket),
+        "text1 {text2} text3"
+    )]
+    // anchor outside (right), head outside (left)
+    #[case(
+        "text1 {text2} text3",
+        Cursor::new(18, 16),
+        TextObjectType::Brackets(TextObjectBracket::CurlyBracket),
+        "text1 {text2} text3"
+    )] // anchor outside, head outside (right)
+    #[case(
+        "text1 {text2} text3",
+        Cursor::new(2, 16),
+        TextObjectType::Brackets(TextObjectBracket::CurlyBracket),
+        "text1 {text2} text3"
+    )] // anchor outside (left), head outside (right)
+    fn test_remove_text_object(
+        #[case] input: &str,
+        #[case] cursor: Cursor,
+        #[case] object_type: TextObjectType,
+        #[case] expected_output: &str,
+    ) {
+        let mut editor = editor_with(input);
+        editor.place(cursor);
+
+        editor.run_edit_command(&EditCommand::RemoveTextObject {
+            text_object: object_type,
+        });
+        let result = editor.get_buffer();
+        assert_eq!(result, expected_output);
+    }
+
+    #[rstest]
+    // `[]` => `[]`
+    #[case("", Cursor::new(0, 0), "", Cursor::new(0, 0))]
+    // Quick test of commit_cursor
+    #[case("", Cursor::new(0, 1), "", Cursor::new(0, 0))]
+    // `[{}]` => `[]`
+    #[case("{}", Cursor::new(0, 1), "", Cursor::new(0, 0))]
+    // `]{}[` => `[]`
+    #[case("{}", Cursor::new(1, 0), "", Cursor::new(0, 0))]
+    // `abc[{}]def` => `ab[c]def`
+    #[case("abc{}def", Cursor::new(3, 4), "abcdef", Cursor::new(2, 2))]
+    // `[abc]` => `[abc]`
+    #[case("abc", Cursor::new(0, 2), "abc", Cursor::new(0, 2))]
+    // `]abc[` => `]abc[`
+    #[case("abc", Cursor::new(2, 0), "abc", Cursor::new(2, 0))]
+    // `{[abc]}` => `[abc]`
+    #[case("{abc}", Cursor::new(1, 3), "abc", Cursor::new(0, 2))]
+    // `[{abc}]` => `[abc]`
+    #[case("{abc}", Cursor::new(0, 4), "abc", Cursor::new(0, 3))]
+    // `[abc]{def}ghi` => `[abc]{def}ghi`
+    #[case("abc{def}ghi", Cursor::new(0, 2), "abc{def}ghi", Cursor::new(0, 2))]
+    // `abc{[def]}ghi` => `abc[def]ghi`
+    #[case("abc{def}ghi", Cursor::new(4, 6), "abcdefghi", Cursor::new(3, 5))]
+    // `abc{]def[}ghi` => `abc]def[ghi`
+    #[case("abc{def}ghi", Cursor::new(6, 4), "abcdefghi", Cursor::new(5, 3))]
+    // `abc{def}[ghi]` => `abc{def}[ghi]`
+    #[case("abc{def}ghi", Cursor::new(8, 10), "abc{def}ghi", Cursor::new(8, 10))]
+    // `[abc{def}ghi]` => `[abc{def}ghi]`
+    #[case("abc{def}ghi", Cursor::new(0, 10), "abc{def}ghi", Cursor::new(0, 10))]
+    // `]abc{def}ghi[` => `]abc{def}ghi[`
+    #[case("abc{def}ghi", Cursor::new(10, 0), "abc{def}ghi", Cursor::new(10, 0))]
+    // `abc[{def}]ghi` => `abc[def]ghi`
+    #[case("abc{def}ghi", Cursor::new(3, 7), "abcdefghi", Cursor::new(3, 6))]
+    // `abc{d[ef}gh]i` => `abc{d[ef}gh]i`
+    // Note : only the head inside a text object can remove the text object
+    #[case("abc{def}ghi", Cursor::new(5, 9), "abc{def}ghi", Cursor::new(5, 9))]
+    // `a[bc{de]f}ghi` => `a[bcde]fghi`
+    #[case("abc{def}ghi", Cursor::new(1, 5), "abcdefghi", Cursor::new(1, 4))]
+    // `abc{de]f}gh[i` => `abcde]fgh[i`
+    #[case("abc{def}ghi", Cursor::new(9, 5), "abcdefghi", Cursor::new(7, 4))]
+    fn test_selection_after_removing_text_object(
+        #[case] input: &str,
+        #[case] input_cursor: Cursor,
+        #[case] expected_buffer: &str,
+        #[case] expected_cursor: Cursor,
+    ) {
+        let mut editor = editor_with(input);
+        editor.place(input_cursor);
+
+        editor.run_edit_command(&EditCommand::RemoveTextObject {
+            text_object: TextObjectType::Brackets(TextObjectBracket::CurlyBracket),
+        });
+        assert_eq!(editor.line_buffer().cursor(), expected_cursor);
+        assert_eq!(editor.get_buffer(), expected_buffer);
+    }
+
+    #[rstest]
+    #[case("", Cursor::new(0, 0), "{}", Cursor::new(1, 1))]
+    #[case("abc", Cursor::new(0, 3), "{abc}", Cursor::new(1, 4))]
+    #[case("abc", Cursor::new(3, 0), "{abc}", Cursor::new(4, 1))]
+    #[case("abc def ghi", Cursor::new(4, 7), "abc {def} ghi", Cursor::new(5, 8))]
+    #[case("abc def ghi", Cursor::new(7, 4), "abc {def} ghi", Cursor::new(8, 5))]
+    fn test_selection_after_adding_text_object(
+        #[case] input: &str,
+        #[case] input_cursor: Cursor,
+        #[case] expected_buffer: &str,
+        #[case] expected_cursor: Cursor,
+    ) {
+        let mut editor = editor_with(input);
+        editor.place(input_cursor);
+
+        editor.run_edit_command(&EditCommand::AddTextObject {
+            text_object: TextObjectType::Brackets(TextObjectBracket::CurlyBracket),
+        });
+        assert_eq!(editor.line_buffer().cursor(), expected_cursor);
+        assert_eq!(editor.get_buffer(), expected_buffer);
+    }
+
+    #[rstest]
+    #[case("", Cursor::new(0, 0), "", Cursor::new(0, 0))]
+    #[case("abc", Cursor::new(0, 2), "abc", Cursor::new(0, 2))]
+    #[case("[abc]", Cursor::new(1, 3), "{abc}", Cursor::new(1, 3))]
+    #[case("[abc]", Cursor::new(3, 1), "{abc}", Cursor::new(3, 1))]
+    #[case("abc def ghi", Cursor::new(4, 6), "abc def ghi", Cursor::new(4, 6))]
+    #[case("abc def ghi", Cursor::new(6, 4), "abc def ghi", Cursor::new(6, 4))]
+    #[case("abc [def] ghi", Cursor::new(5, 7), "abc {def} ghi", Cursor::new(5, 7))]
+    #[case("abc [def] ghi", Cursor::new(7, 5), "abc {def} ghi", Cursor::new(7, 5))]
+    fn test_selection_after_replacing_text_object(
+        #[case] input: &str,
+        #[case] input_cursor: Cursor,
+        #[case] expected_buffer: &str,
+        #[case] expected_cursor: Cursor,
+    ) {
+        let mut editor = editor_with(input);
+        editor.place(input_cursor);
+
+        editor.run_edit_command(&EditCommand::ReplaceTextObject {
+            old: TextObjectType::Brackets(TextObjectBracket::SquareBracket),
+            new: TextObjectType::Brackets(TextObjectBracket::CurlyBracket),
+        });
+        assert_eq!(editor.line_buffer().cursor(), expected_cursor);
+        assert_eq!(editor.get_buffer(), expected_buffer);
+    }
+
+    #[rstest]
+    #[case(
+        "",
+        Cursor::new(0, 0),
+        TextObjectType::Quotes(TextObjectQuote::DoubleQuote),
+        TextObjectType::Brackets(TextObjectBracket::Parenthesis),
+        ""
+    )] // replace text object in an empty buffer
+    #[case(
+        "",
+        Cursor::new(0, 0),
+        TextObjectType::Brackets(TextObjectBracket::CurlyBracket),
+        TextObjectType::Brackets(TextObjectBracket::Parenthesis),
+        ""
+    )] // replace another type of text object in an empty buffer
+    #[case(
+        "{}",
+        Cursor::new(0, 1),
+        TextObjectType::Brackets(TextObjectBracket::CurlyBracket),
+        TextObjectType::Brackets(TextObjectBracket::Parenthesis),
+        "()"
+    )] // replace a text object surrounded by nothing else
+    #[case(
+        "{text}",
+        Cursor::new(0, 4),
+        TextObjectType::Brackets(TextObjectBracket::CurlyBracket),
+        TextObjectType::Brackets(TextObjectBracket::Parenthesis),
+        "(text)"
+    )] // replace a text object around a word
+    #[case(
+        "{t}ext",
+        Cursor::new(0, 1),
+        TextObjectType::Brackets(TextObjectBracket::CurlyBracket),
+        TextObjectType::Brackets(TextObjectBracket::Parenthesis),
+        "(t)ext"
+    )] // replace a text object around a character
+    #[case(
+        "{text}",
+        Cursor::new(0, 4),
+        TextObjectType::Word,
+        TextObjectType::Brackets(TextObjectBracket::Parenthesis),
+        "{text}"
+    )] // Attempting to replace a "word" around a word, which won't do anything
+    #[case(
+        "{text}",
+        Cursor::new(0, 4),
+        TextObjectType::BigWord,
+        TextObjectType::Brackets(TextObjectBracket::Parenthesis),
+        "{text}"
+    )] // Attempting to replace a "big word" around a word, which won't do anything
+    #[case(
+        "text1 {text2} text3",
+        Cursor::new(6, 11),
+        TextObjectType::Brackets(TextObjectBracket::CurlyBracket),
+        TextObjectType::Brackets(TextObjectBracket::Parenthesis),
+        "text1 (text2) text3"
+    )] // replace a text object around a word in the middle of the buffer
+    #[case(
+        "text1 {{text2}} text3",
+        Cursor::new(7, 12),
+        TextObjectType::Brackets(TextObjectBracket::CurlyBracket),
+        TextObjectType::Brackets(TextObjectBracket::Parenthesis),
+        "text1 {(text2)} text3"
+    )]
+    // replace a new text object around a word inside of the same text object
+    // For the following test, replacing a text object may occur only around the cursor head
+    #[case(
+        "text1 {text2} text3",
+        Cursor::new(0, 8),
+        TextObjectType::Brackets(TextObjectBracket::CurlyBracket),
+        TextObjectType::Brackets(TextObjectBracket::Parenthesis),
+        "text1 (text2) text3"
+    )] // anchor outside (left), head inside
+    #[case(
+        "text1 {text2} text3",
+        Cursor::new(18, 8),
+        TextObjectType::Brackets(TextObjectBracket::CurlyBracket),
+        TextObjectType::Brackets(TextObjectBracket::Parenthesis),
+        "text1 (text2) text3"
+    )]
+    // anchor outside (right), head inside
+    #[case(
+        "text1 {text2} text3",
+        Cursor::new(0, 2),
+        TextObjectType::Brackets(TextObjectBracket::CurlyBracket),
+        TextObjectType::Brackets(TextObjectBracket::Parenthesis),
+        "text1 {text2} text3"
+    )]
+    // anchor outside, head outside (left)
+    #[case(
+        "text1 {text2} text3",
+        Cursor::new(16, 2),
+        TextObjectType::Brackets(TextObjectBracket::CurlyBracket),
+        TextObjectType::Brackets(TextObjectBracket::Parenthesis),
+        "text1 {text2} text3"
+    )]
+    // anchor outside (right), head outside (left)
+    #[case(
+        "text1 {text2} text3",
+        Cursor::new(18, 16),
+        TextObjectType::Brackets(TextObjectBracket::CurlyBracket),
+        TextObjectType::Brackets(TextObjectBracket::Parenthesis),
+        "text1 {text2} text3"
+    )] //
+    #[case(
+        "text1 {text2} text3",
+        Cursor::new(2, 16),
+        TextObjectType::Brackets(TextObjectBracket::CurlyBracket),
+        TextObjectType::Brackets(TextObjectBracket::Parenthesis),
+        "text1 {text2} text3"
+    )] // anchor outside (left), head outside (right)
+    fn test_replace_text_object(
+        #[case] input: &str,
+        #[case] cursor: Cursor,
+        #[case] old: TextObjectType,
+        #[case] new: TextObjectType,
+        #[case] expected_output: &str,
+    ) {
+        let mut editor = editor_with(input);
+        editor.place(cursor);
+
+        editor.run_edit_command(&EditCommand::ReplaceTextObject { old, new });
+        let result = editor.get_buffer();
+        assert_eq!(result, expected_output);
+    }
+
+    #[rstest]
+    #[case("f(a, \"b c\")", 7, TextObjectScope::Inner, "b c")] // quote inside brackets
+    #[case("f(a, \"b c\")", 3, TextObjectScope::Inner, "a, \"b c\"")] // brackets only
+    #[case("\"x (y) z\"", 4, TextObjectScope::Inner, "y")] // brackets inside quotes
+    #[case("\"x (y) z\"", 1, TextObjectScope::Around, "\"x (y) z\"")] // quotes only
+    #[case("{[a]}", 2, TextObjectScope::Around, "[a]")] // mixed brackets
+    fn test_select_any_pair(
+        #[case] input: &str,
+        #[case] head: usize,
+        #[case] scope: TextObjectScope,
+        #[case] expected_selection: &str,
+    ) {
+        let mut editor = editor_with(input);
+        editor.place(Cursor::point(head));
+        editor.run_edit_command(&EditCommand::SelectTextObject(TextObject {
+            scope,
+            object_type: TextObjectType::AnyPair,
+            check_next: false,
+        }));
+        let cursor = editor.line_buffer().cursor();
+        assert_eq!(&input[cursor.anchor()..cursor.head()], expected_selection);
+    }
+
+    #[rstest]
+    #[case("f(a, \"b c\")", 7, TextObjectType::AnyPair, "f(a, b c)")]
+    #[case("f(a, \"b c\")", 3, TextObjectType::AnyPair, "fa, \"b c\"")]
+    #[case("{[a]}", 2, TextObjectType::AnyPair, "{a}")]
+    #[case("{[a]}", 2, TextObjectType::Brackets(TextObjectBracket::All), "{a}")]
+    #[case("'a \"b\"'", 4, TextObjectType::Quotes(TextObjectQuote::All), "'a b'")]
+    #[case("abc", 1, TextObjectType::AnyPair, "abc")]
+    fn test_remove_found_pair(
+        #[case] input: &str,
+        #[case] head: usize,
+        #[case] object_type: TextObjectType,
+        #[case] expected_output: &str,
+    ) {
+        let mut editor = editor_with(input);
+        editor.place(Cursor::point(head));
+        editor.run_edit_command(&EditCommand::RemoveTextObject {
+            text_object: object_type,
+        });
+        assert_eq!(editor.get_buffer(), expected_output);
+    }
+
+    #[rstest]
+    #[case("f(a, \"b c\")", 7, "f(a, [b c])")]
+    #[case("f(a, \"b c\")", 3, "f[a, \"b c\"]")]
+    #[case("abc", 1, "abc")]
+    fn test_replace_any_pair(
+        #[case] input: &str,
+        #[case] head: usize,
+        #[case] expected_output: &str,
+    ) {
+        let mut editor = editor_with(input);
+        editor.place(Cursor::point(head));
+        editor.run_edit_command(&EditCommand::ReplaceTextObject {
+            old: TextObjectType::AnyPair,
+            new: TextObjectType::Brackets(TextObjectBracket::SquareBracket),
+        });
+        assert_eq!(editor.get_buffer(), expected_output);
+    }
+
+    #[allow(clippy::identity_op)]
+    #[test]
+    fn test_custom_pair_unicode_safety() {
+        let (left_char, right_char) = ('𐊢', '»');
+        let left_len = left_char.len_utf8();
+        let custom_pair = TextObjectType::Pair {
+            left: left_char,
+            right: right_char,
+        };
+        let mut editor = editor_with("abc");
+
+        editor.place(Cursor::new(0, 3));
+
+        editor.run_edit_command(&EditCommand::AddTextObject {
+            text_object: custom_pair,
+        });
+        assert_eq!(
+            editor.line_buffer().cursor(),
+            Cursor::new(0 + left_len, 3 + left_len)
+        );
+        assert_eq!(editor.get_buffer(), "𐊢abc»");
+        editor.run_edit_command(&EditCommand::RemoveTextObject {
+            text_object: custom_pair,
+        });
+        assert_eq!(editor.line_buffer().cursor(), Cursor::new(0, 3));
+        assert_eq!(editor.get_buffer(), "abc");
+        editor.set_buffer(String::from("[abc]"), UndoBehavior::NoOp);
+        editor.place(Cursor::new(1, 4));
+        editor.run_edit_command(&EditCommand::ReplaceTextObject {
+            old: TextObjectType::Brackets(TextObjectBracket::SquareBracket),
+            new: custom_pair,
+        });
+        assert_eq!(
+            editor.line_buffer().cursor(),
+            Cursor::new(0 + left_len, 3 + left_len)
+        );
+        assert_eq!(editor.get_buffer(), "𐊢abc»");
+        editor.run_edit_command(&EditCommand::ReplaceTextObject {
+            old: custom_pair,
+            new: TextObjectType::Brackets(TextObjectBracket::SquareBracket),
+        });
+        assert_eq!(editor.line_buffer().cursor(), Cursor::new(1, 4));
+        assert_eq!(editor.get_buffer(), "[abc]");
+        // with reversed cursor
+        editor.place(Cursor::new(4, 1));
+        editor.run_edit_command(&EditCommand::ReplaceTextObject {
+            old: TextObjectType::Brackets(TextObjectBracket::SquareBracket),
+            new: custom_pair,
+        });
+        assert_eq!(
+            editor.line_buffer().cursor(),
+            Cursor::new(3 + left_len, 0 + left_len)
+        );
+        assert_eq!(editor.get_buffer(), "𐊢abc»");
+        editor.run_edit_command(&EditCommand::ReplaceTextObject {
+            old: custom_pair,
+            new: TextObjectType::Brackets(TextObjectBracket::SquareBracket),
+        });
+        assert_eq!(editor.line_buffer().cursor(), Cursor::new(4, 1));
+        assert_eq!(editor.get_buffer(), "[abc]");
     }
 
     // --- MotionTarget verbs (Move / Extend / Cut / Copy / Erase) ---
@@ -4629,6 +6148,16 @@ mod test {
             editor.move_to_position(1, false);
             editor.run_edit_command(&EditCommand::Move(MotionTarget::LineStartNonBlank));
             assert_eq!(editor.insertion_point(), 1);
+        }
+
+        // --- `mm` (goto matching bracket) ---
+
+        #[test]
+        fn helix_extend_matching_bracket_covers_both_brackets() {
+            let mut editor = helix_select_editor("f(a)b");
+            editor.move_to_position(1, false);
+            editor.run_edit_command(&EditCommand::Extend(MotionTarget::MatchingBracket));
+            assert_eq!(editor.get_selection(), Some((1, 4)));
         }
 
         // --- operations that keep the selection ---
@@ -5100,6 +6629,7 @@ mod test {
             editor.run_edit_command(&EditCommand::PasteAtSelectionEdge {
                 direction: Direction::Forward,
                 count: 1,
+                select_pasted: true,
             });
 
             assert_eq!(editor.get_buffer(), "foobar");
@@ -5118,6 +6648,7 @@ mod test {
             editor.run_edit_command(&EditCommand::PasteAtSelectionEdge {
                 direction: Direction::Backward,
                 count: 1,
+                select_pasted: true,
             });
 
             assert_eq!(editor.get_buffer(), "fobaro");
@@ -5136,6 +6667,7 @@ mod test {
             editor.run_edit_command(&EditCommand::PasteAtSelectionEdge {
                 direction: Direction::Forward,
                 count: 3,
+                select_pasted: true,
             });
 
             assert_eq!(editor.get_buffer(), "fooababab");
@@ -5156,6 +6688,7 @@ mod test {
             editor.run_edit_command(&EditCommand::PasteAtSelectionEdge {
                 direction: Direction::Forward,
                 count: 1,
+                select_pasted: true,
             });
 
             assert_eq!(editor.get_buffer(), "foobar");
@@ -5179,11 +6712,285 @@ mod test {
             editor.run_edit_command(&EditCommand::PasteAtSelectionEdge {
                 direction: Direction::Forward,
                 count: 1,
+                select_pasted: true,
             });
 
             assert_eq!(editor.get_buffer(), "cafééx");
             // 3 bytes of payload from the far edge of the first `é`
             assert_eq!(editor.get_selection(), Some((5, 8)));
+        }
+
+        /// Text ending in a line ending goes in as whole lines, wherever in the
+        /// line the caret rests. `foo\nbaz` with the caret on the first `o`.
+        #[rstest]
+        #[case::below(Direction::Forward, "foo\nbar\nbaz", (4, 8))]
+        #[case::above(Direction::Backward, "bar\nfoo\nbaz", (0, 4))]
+        fn helix_paste_of_a_terminated_line_lands_on_a_line_boundary(
+            #[case] direction: Direction,
+            #[case] buffer: &str,
+            #[case] selection: (usize, usize),
+        ) {
+            let mut editor = helix_editor("foo\nbaz");
+            editor.move_to_position(1, false);
+            editor.commit_cursor();
+            editor.cut_buffer.set("bar\n", Granularity::CharWise);
+
+            editor.run_edit_command(&EditCommand::PasteAtSelectionEdge {
+                direction,
+                count: 1,
+                select_pasted: true,
+            });
+
+            assert_eq!(editor.get_buffer(), buffer);
+            assert_eq!(editor.get_selection(), Some(selection));
+        }
+
+        /// `x` `y` `p` duplicates the line below itself: the selection's `end`
+        /// is already the next line's first byte, and reading the last line off
+        /// it would skip a line.
+        #[test]
+        fn helix_paste_after_a_line_selection_lands_right_below_it() {
+            let mut editor = helix_editor("foo\nbaz\nqux");
+            editor.line_buffer.set_cursor(Cursor::new(0, 4));
+            editor.cut_buffer.set("foo\n", Granularity::CharWise);
+
+            editor.run_edit_command(&EditCommand::PasteAtSelectionEdge {
+                direction: Direction::Forward,
+                count: 1,
+                select_pasted: true,
+            });
+
+            assert_eq!(editor.get_buffer(), "foo\nfoo\nbaz\nqux");
+            assert_eq!(editor.get_selection(), Some((4, 8)));
+        }
+
+        /// Below an unterminated last line is the buffer end. Upstream inserts
+        /// no newline of its own there either.
+        #[test]
+        fn helix_paste_below_an_unterminated_last_line_appends() {
+            let mut editor = helix_editor("foo");
+            editor.move_to_position(1, false);
+            editor.commit_cursor();
+            editor.cut_buffer.set("bar\n", Granularity::CharWise);
+
+            editor.run_edit_command(&EditCommand::PasteAtSelectionEdge {
+                direction: Direction::Forward,
+                count: 1,
+                select_pasted: true,
+            });
+
+            assert_eq!(editor.get_buffer(), "foobar\n");
+        }
+
+        /// Pasting from select mode leaves the selection on the text it
+        /// covered: untouched by a paste after it, pushed along by one before.
+        /// Built head-first, so the shift has to keep the direction too.
+        #[rstest]
+        #[case::after(Direction::Forward, "foo barXY", (4, 7))]
+        #[case::before(Direction::Backward, "foo XYbar", (6, 9))]
+        fn helix_paste_without_select_pasted_keeps_the_selection(
+            #[case] direction: Direction,
+            #[case] buffer: &str,
+            #[case] selection: (usize, usize),
+        ) {
+            let mut editor = helix_editor("foo bar");
+            editor.line_buffer.set_cursor(Cursor::new(7, 4));
+            editor.cut_buffer.set("XY", Granularity::CharWise);
+
+            editor.run_edit_command(&EditCommand::PasteAtSelectionEdge {
+                direction,
+                count: 1,
+                select_pasted: false,
+            });
+
+            assert_eq!(editor.get_buffer(), buffer);
+            assert_eq!(editor.get_selection(), Some(selection));
+            let cursor = editor.line_buffer.cursor();
+            assert!(cursor.head() < cursor.anchor(), "direction is kept");
+        }
+
+        /// Pasted text arrives with `\n` line endings whatever its source
+        /// used, as upstream rewrites them to the document's.
+        #[rstest]
+        #[case::paste(
+            EditCommand::PasteAtSelectionEdge {
+                direction: Direction::Forward,
+                count: 1,
+                select_pasted: true,
+            },
+            "fooa\nb\n"
+        )]
+        #[case::replace(EditCommand::ReplaceSelection { count: 1 }, "fa\nb\n")]
+        fn helix_paste_normalizes_line_endings(#[case] command: EditCommand, #[case] buffer: &str) {
+            let mut editor = helix_editor("foo");
+            editor.line_buffer.set_cursor(Cursor::new(1, 3));
+            editor.cut_buffer.set("a\r\nb\r", Granularity::CharWise);
+
+            editor.run_edit_command(&command);
+
+            assert_eq!(editor.get_buffer(), buffer);
+        }
+
+        /// A `LineWise` cut buffer, which vi's `yy` leaves without its
+        /// terminator, pastes as the line it stands for. Reachable by
+        /// switching edit mode.
+        #[test]
+        fn helix_paste_of_a_linewise_cut_buffer_pastes_a_line() {
+            let mut editor = helix_editor("foo\nbaz");
+            editor.move_to_position(1, false);
+            editor.commit_cursor();
+            editor.cut_buffer.set("bar", Granularity::LineWise);
+
+            editor.run_edit_command(&EditCommand::PasteAtSelectionEdge {
+                direction: Direction::Forward,
+                count: 1,
+                select_pasted: true,
+            });
+
+            assert_eq!(editor.get_buffer(), "foo\nbar\nbaz");
+        }
+
+        /// The `Space` commands of helix mode.
+        #[cfg(feature = "system_clipboard")]
+        mod system_clipboard {
+            use super::*;
+            use pretty_assertions::assert_eq;
+
+            /// `foo bar` with `bar` selected and `content` on the system
+            /// clipboard.
+            fn editor_with_clipboard(content: &str) -> Editor {
+                let mut editor = with_local_system_clipboard(helix_editor("foo bar"), content);
+                editor.line_buffer.set_cursor(Cursor::new(4, 7));
+                editor
+            }
+
+            /// `Space y` fills the system clipboard, leaves the register alone
+            /// and keeps the selection, as `y` does.
+            #[test]
+            fn yank_fills_the_system_clipboard_only() {
+                let mut editor = editor_with_clipboard("");
+                editor.cut_buffer.set("reg", Granularity::CharWise);
+
+                editor.run_edit_command(&EditCommand::CopySelectionSystem);
+
+                assert_eq!(editor.system_clipboard.get().0, "bar");
+                assert_eq!(editor.cut_buffer.get().0, "reg");
+                assert_eq!(editor.get_selection(), Some((4, 7)));
+            }
+
+            /// `Space p`/`Space P` read the system clipboard, not the register.
+            #[rstest]
+            #[case::after(Direction::Forward, "foo barXY", (7, 9))]
+            #[case::before(Direction::Backward, "foo XYbar", (4, 6))]
+            fn paste_reads_the_system_clipboard(
+                #[case] direction: Direction,
+                #[case] buffer: &str,
+                #[case] selection: (usize, usize),
+            ) {
+                let mut editor = editor_with_clipboard("XY");
+                editor.cut_buffer.set("reg", Granularity::CharWise);
+
+                run_on_system(
+                    &mut editor,
+                    EditCommand::PasteAtSelectionEdge {
+                        direction,
+                        count: 1,
+                        select_pasted: true,
+                    },
+                );
+
+                assert_eq!(editor.get_buffer(), buffer);
+                assert_eq!(editor.get_selection(), Some(selection));
+                assert_eq!(editor.cut_buffer.get().0, "reg");
+            }
+
+            /// `Space R` reads the system clipboard, not the register.
+            #[test]
+            fn replace_reads_the_system_clipboard() {
+                let mut editor = editor_with_clipboard("XY");
+                editor.cut_buffer.set("reg", Granularity::CharWise);
+
+                run_on_system(&mut editor, EditCommand::ReplaceSelection { count: 1 });
+
+                assert_eq!(editor.get_buffer(), "foo XY");
+                assert_eq!(editor.get_selection(), Some((4, 6)));
+                assert_eq!(editor.cut_buffer.get().0, "reg");
+            }
+
+            /// An empty clipboard must not turn `Space R` into a delete.
+            #[test]
+            fn replace_from_an_empty_clipboard_keeps_the_selection() {
+                let mut editor = editor_with_clipboard("");
+
+                run_on_system(&mut editor, EditCommand::ReplaceSelection { count: 1 });
+
+                assert_eq!(editor.get_buffer(), "foo bar");
+                assert_eq!(editor.get_selection(), Some((4, 7)));
+            }
+        }
+
+        /// Helix `R`: the selection becomes the yanked text, which stays
+        /// selected.
+        #[rstest]
+        #[case::once(1, "foo XY", (4, 6))]
+        #[case::counted(2, "foo XYXY", (4, 8))]
+        fn helix_replace_swaps_the_selection_and_selects_the_result(
+            #[case] count: usize,
+            #[case] buffer: &str,
+            #[case] selection: (usize, usize),
+        ) {
+            let mut editor = helix_editor("foo bar");
+            editor.line_buffer.set_cursor(Cursor::new(4, 7));
+            editor.cut_buffer.set("XY", Granularity::CharWise);
+
+            editor.run_edit_command(&EditCommand::ReplaceSelection { count });
+
+            assert_eq!(editor.get_buffer(), buffer);
+            assert_eq!(editor.get_selection(), Some(selection));
+        }
+
+        /// A host can build the command with any count. `str::repeat` panics
+        /// when the length overflows, so the count is capped.
+        #[rstest]
+        #[case::replace(EditCommand::ReplaceSelection { count: usize::MAX })]
+        #[case::paste(EditCommand::PasteAtSelectionEdge {
+            direction: Direction::Forward,
+            count: usize::MAX,
+            select_pasted: true,
+        })]
+        fn a_counted_helix_paste_caps_an_absurd_count(#[case] command: EditCommand) {
+            let mut editor = helix_editor("foo bar");
+            editor.line_buffer.set_cursor(Cursor::new(4, 7));
+            editor.cut_buffer.set("XY", Granularity::CharWise);
+
+            editor.run_edit_command(&command);
+
+            assert_eq!(editor.get_selection().map(|(s, e)| e - s), Some(2 * 65535));
+        }
+
+        /// The replacement is one undo step back to the original text.
+        #[test]
+        fn helix_replace_is_a_single_undo_step() {
+            let mut editor = helix_editor("foo bar");
+            editor.line_buffer.set_cursor(Cursor::new(4, 7));
+            editor.cut_buffer.set("XY", Granularity::CharWise);
+
+            editor.run_edit_command(&EditCommand::ReplaceSelection { count: 1 });
+            editor.run_edit_command(&EditCommand::Undo);
+
+            assert_eq!(editor.get_buffer(), "foo bar");
+        }
+
+        /// An empty cut buffer must not turn `R` into a delete.
+        #[test]
+        fn helix_replace_from_an_empty_cut_buffer_keeps_the_selection() {
+            let mut editor = helix_editor("foo bar");
+            editor.line_buffer.set_cursor(Cursor::new(4, 7));
+
+            editor.run_edit_command(&EditCommand::ReplaceSelection { count: 1 });
+
+            assert_eq!(editor.get_buffer(), "foo bar");
+            assert_eq!(editor.get_selection(), Some((4, 7)));
         }
     }
 
@@ -5323,6 +7130,7 @@ mod test {
     /// across a sweep of positions — catching the position-dependent skips that
     /// the hand-picked single-position tests above missed.
     #[test]
+    #[allow(deprecated)] // still pins `MoveWordRightEnd` until it is removed
     fn word_commands_match_legacy_spec_at_every_position() {
         let buffers = [
             "foo bar baz",
@@ -5341,57 +7149,39 @@ mod test {
                 // compare the resulting (buffer, register). `wb` resolves a word
                 // boundary the same way the commands' plumbing does, so this pins
                 // that the dispatch/operate wiring stays faithful to `locate_word`.
-                fn wb(
-                    lb: &LineBuffer,
-                    kind: WordKind,
-                    edge: WordEdge,
-                    fwd: bool,
-                    block: bool,
-                ) -> usize {
-                    let buf = lb.get_buffer();
-                    let origin = lb.insertion_point();
-                    // Mirror resolve_motion's block word-end identity independently
-                    // (the bar boundary one cell over, rendered one cell back).
-                    use crate::core_editor::graphemes::{
-                        next_grapheme_boundary, prev_grapheme_boundary,
-                    };
+                fn wb(lb: &LineBuffer, kind: WordKind, edge: WordEdge, fwd: bool) -> usize {
                     use crate::core_editor::word;
                     let dir = if fwd {
                         Direction::Forward
                     } else {
                         Direction::Backward
                     };
-                    if block && fwd && edge == WordEdge::End {
-                        let probe = next_grapheme_boundary(buf, origin);
-                        prev_grapheme_boundary(buf, word::locate_word(buf, probe, kind, edge, dir))
-                    } else {
-                        word::locate_word(buf, origin, kind, edge, dir)
-                    }
+                    word::locate_word(lb.get_buffer(), lb.insertion_point(), kind, edge, dir)
                 }
                 #[allow(clippy::type_complexity)]
                 let moves: &[(EditCommand, fn(&LineBuffer) -> usize)] = &[
                     (EditCommand::MoveWordLeft { select: false }, |lb| {
-                        wb(lb, WordKind::Unicode, WordEdge::Start, false, false)
+                        wb(lb, WordKind::Unicode, WordEdge::Start, false)
                     }),
                     (EditCommand::MoveBigWordLeft { select: false }, |lb| {
-                        wb(lb, WordKind::LongWord, WordEdge::Start, false, false)
+                        wb(lb, WordKind::LongWord, WordEdge::Start, false)
                     }),
                     // bar caret: forward word-end rests on the trailing boundary
                     (EditCommand::MoveWordRight { select: false }, |lb| {
-                        wb(lb, WordKind::Unicode, WordEdge::End, true, false)
+                        wb(lb, WordKind::Unicode, WordEdge::End, true)
                     }),
                     (EditCommand::MoveWordRightStart { select: false }, |lb| {
-                        wb(lb, WordKind::Unicode, WordEdge::Start, true, false)
+                        wb(lb, WordKind::Unicode, WordEdge::Start, true)
                     }),
                     (EditCommand::MoveBigWordRightStart { select: false }, |lb| {
-                        wb(lb, WordKind::LongWord, WordEdge::Start, true, false)
+                        wb(lb, WordKind::LongWord, WordEdge::Start, true)
                     }),
-                    // vi-`e` on-char reading, forced block geometry
+                    // the same target as MoveWordRight, see #766
                     (EditCommand::MoveWordRightEnd { select: false }, |lb| {
-                        wb(lb, WordKind::Unicode, WordEdge::End, true, true)
+                        wb(lb, WordKind::Unicode, WordEdge::End, true)
                     }),
                     (EditCommand::MoveBigWordRightEnd { select: false }, |lb| {
-                        wb(lb, WordKind::LongWord, WordEdge::End, true, true)
+                        wb(lb, WordKind::LongWord, WordEdge::End, true)
                     }),
                 ];
                 for (cmd, legacy) in moves {
@@ -5420,37 +7210,32 @@ mod test {
                     (
                         EditCommand::CutWordLeft,
                         EditCommand::CopyWordLeft,
-                        |lb, ip| (wb(lb, WordKind::Unicode, WordEdge::Start, false, false), ip),
+                        |lb, ip| (wb(lb, WordKind::Unicode, WordEdge::Start, false), ip),
                     ),
                     (
                         EditCommand::CutBigWordLeft,
                         EditCommand::CopyBigWordLeft,
-                        |lb, ip| {
-                            (
-                                wb(lb, WordKind::LongWord, WordEdge::Start, false, false),
-                                ip,
-                            )
-                        },
+                        |lb, ip| (wb(lb, WordKind::LongWord, WordEdge::Start, false), ip),
                     ),
                     (
                         EditCommand::CutWordRight,
                         EditCommand::CopyWordRight,
-                        |lb, ip| (ip, wb(lb, WordKind::Unicode, WordEdge::End, true, false)),
+                        |lb, ip| (ip, wb(lb, WordKind::Unicode, WordEdge::End, true)),
                     ),
                     (
                         EditCommand::CutBigWordRight,
                         EditCommand::CopyBigWordRight,
-                        |lb, ip| (ip, wb(lb, WordKind::LongWord, WordEdge::End, true, false)),
+                        |lb, ip| (ip, wb(lb, WordKind::LongWord, WordEdge::End, true)),
                     ),
                     (
                         EditCommand::CutWordRightToNext,
                         EditCommand::CopyWordRightToNext,
-                        |lb, ip| (ip, wb(lb, WordKind::Unicode, WordEdge::Start, true, false)),
+                        |lb, ip| (ip, wb(lb, WordKind::Unicode, WordEdge::Start, true)),
                     ),
                     (
                         EditCommand::CutBigWordRightToNext,
                         EditCommand::CopyBigWordRightToNext,
-                        |lb, ip| (ip, wb(lb, WordKind::LongWord, WordEdge::Start, true, false)),
+                        |lb, ip| (ip, wb(lb, WordKind::LongWord, WordEdge::Start, true)),
                     ),
                 ];
                 for (cut_cmd, copy_cmd, legacy) in ops {

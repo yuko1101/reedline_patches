@@ -4,7 +4,8 @@ use crate::core_editor::{ensure_grapheme_boundary_next, ensure_grapheme_boundary
 use crate::terminal_extensions::semantic_prompt::{PromptKind, SemanticPromptMarkers};
 use crate::Prompt;
 
-use super::utils::strip_ansi;
+use super::frame::Span;
+use super::utils::{escape_control, strip_ansi};
 
 /// A representation of a buffer with styling, used for doing syntax highlighting
 #[derive(Clone)]
@@ -131,11 +132,60 @@ impl StyledText {
         }
     }
 
+    /// The buffer around `insertion_point` as styled runs of its own text,
+    /// split where [`StyledText::render_around_insertion_point`] splits it.
+    ///
+    /// For the frame layout, which draws what that render writes into the
+    /// string itself: the continuation after each newline, the caret form
+    /// of a control character and the blank a selected newline shows on.
+    /// Left to the layout, none of them is counted as a grapheme of the
+    /// buffer, and the text of a run is the editor's, byte for byte.
+    ///
+    /// The style reaches the layout as the escapes [`Style::paint`] would
+    /// write around each line, none without `use_ansi_coloring`.
+    /// [`Span::newline_shows`] is the one thing a style says besides. It
+    /// holds without coloring too, as the blank is drawn without it.
+    pub(crate) fn render_buffer_around(
+        &self,
+        insertion_point: usize,
+        use_ansi_coloring: bool,
+    ) -> (Vec<Span>, Vec<Span>) {
+        let span = |style: &Style, text: &str| {
+            let (prefix, suffix) = if use_ansi_coloring {
+                (style.prefix().to_string(), style.suffix().to_string())
+            } else {
+                (String::new(), String::new())
+            };
+            Span {
+                prefix,
+                text: text.to_string(),
+                suffix,
+                newline_shows: shows_on_a_blank_cell(style),
+            }
+        };
+        let (mut before, mut after) = (Vec::new(), Vec::new());
+        let mut start = 0;
+        for (style, text) in &self.buffer {
+            let end = start + text.len();
+            if start >= insertion_point {
+                after.push(span(style, text));
+            } else if end <= insertion_point {
+                before.push(span(style, text));
+            } else {
+                let (left, right) = text.split_at(insertion_point - start);
+                before.push(span(style, left));
+                after.push(span(style, right));
+            }
+            start = end;
+        }
+        (before, after)
+    }
+
     /// Apply the ANSI style formatting to the full string.
     pub fn render_simple(&self) -> String {
         self.buffer
             .iter()
-            .map(|(style, text)| style.paint(text).to_string())
+            .map(|(style, text)| style.paint(escape_control(text)).to_string())
             .collect()
     }
 
@@ -159,6 +209,70 @@ fn shows_on_a_blank_cell(style: &Style) -> bool {
     style.background.is_some() || style.is_reverse || style.is_underline || style.is_strikethrough
 }
 
+/// What follows each newline of the buffer: the multiline indicator, wrapped in
+/// secondary prompt markers when the terminal gets them
+/// (`\n` + `A;k=s` + indicator + `B`).
+///
+/// `reflowed` takes [`SemanticPromptMarkers::reflowed_prompt_start`] as the
+/// `A`, for text the frame painter draws.
+fn format_continuation(
+    multiline_prompt: &str,
+    semantic_markers: Option<&dyn SemanticPromptMarkers>,
+    reflowed: bool,
+) -> String {
+    match semantic_markers {
+        Some(markers) => {
+            let start = if reflowed {
+                markers.reflowed_prompt_start(PromptKind::Secondary)
+            } else {
+                markers.prompt_start(PromptKind::Secondary)
+            };
+            format!(
+                "\n{start}{multiline_prompt}{}",
+                markers.command_input_start()
+            )
+        }
+        None => format!("\n{multiline_prompt}"),
+    }
+}
+
+/// Gives each line a hint continues onto the multiline indicator the buffer's
+/// lines get (#530), so a multi-line hint lines up with the text it completes.
+///
+/// The indicator goes in unstyled, inside whatever style the hinter has open
+/// at the newline, so it is drawn like the hint and marks those rows as not
+/// typed yet, rather than in the prompt's multiline color.
+///
+/// `reflowed` is set when the frame painter draws the hint, see
+/// [`SemanticPromptMarkers::reflowed_prompt_start`].
+pub(crate) fn continue_hint_lines(
+    hint: String,
+    prompt: &dyn Prompt,
+    use_ansi_coloring: bool,
+    semantic_markers: Option<&dyn SemanticPromptMarkers>,
+    reflowed: bool,
+) -> String {
+    if !hint.contains('\n') {
+        return hint;
+    }
+
+    // Stripped, since a reset in a styled indicator would end the hint's style
+    // for the rest of the row.
+    let continuation = format_continuation(
+        &strip_ansi(&prompt.render_prompt_multiline_indicator()),
+        semantic_markers,
+        reflowed,
+    );
+    // Without coloring the buffer drops its markers too, see
+    // `render_around_insertion_point`.
+    let continuation = if use_ansi_coloring {
+        continuation
+    } else {
+        strip_ansi(&continuation)
+    };
+    hint.replace('\n', &continuation)
+}
+
 fn render_as_string(
     renderable: &(Style, String),
     prompt_style: &Style,
@@ -166,20 +280,7 @@ fn render_as_string(
     semantic_markers: Option<&dyn SemanticPromptMarkers>,
 ) -> String {
     let mut rendered = String::new();
-
-    // Build the formatted multiline prompt with optional semantic markers
-    let formatted_multiline_prompt = if let Some(markers) = semantic_markers {
-        // Wrap multiline indicator with secondary prompt markers:
-        // \n + A;k=s + multiline_prompt + B
-        format!(
-            "\n{}{}{}",
-            markers.prompt_start(PromptKind::Secondary),
-            multiline_prompt,
-            markers.command_input_start()
-        )
-    } else {
-        format!("\n{multiline_prompt}")
-    };
+    let formatted_multiline_prompt = format_continuation(multiline_prompt, semantic_markers, false);
 
     // `split` consumes the `\n`, so a terminator has no glyph left to carry the
     // style and a selection covering it paints nothing. Every piece but the last
@@ -189,7 +290,8 @@ fn render_as_string(
     // Only when the style would actually show on a blank cell, or a highlighter
     // that emits the buffer as one plain chunk would gain a stray space per line
     // in every mode. The `\r` of a CRLF is the terminator's own, thus the cell
-    // replaces it; a trailing `\r` on the *last* piece is buffer content, stays.
+    // replaces it; a trailing `\r` on the *last* piece is buffer content, and
+    // shows as `^M` with every other control character.
     //
     // The cell is a real column, so `required_lines` and `cursor_pos` count it.
     // That shows up only on a selected line which exactly fills the terminal.
@@ -201,6 +303,7 @@ fn render_as_string(
         } else {
             line
         };
+        let line = escape_control(line);
 
         // One `paint` for line and cell together: two would wrap each in its own
         // escape pair, and the rendered string is asserted verbatim.
@@ -440,6 +543,50 @@ mod test {
         }
     }
 
+    /// What the frame layout gets: the editor's own text, with nothing drawn
+    /// into it. The continuation, the caret form of the `^A` and the blank
+    /// of the selected newline are the layout's to draw, so none of them
+    /// can be taken for a grapheme of the buffer.
+    #[test]
+    fn the_runs_for_the_frame_hold_the_buffer_as_the_editor_has_it() {
+        let sel = Style::new().reverse();
+        let mut styled = StyledText {
+            buffer: vec![(Style::new(), "a\x01 \r\nb".into())],
+        };
+        styled.style_range(2, 5, sel);
+
+        let (before, after) = styled.render_buffer_around(3, true);
+
+        let texts = |spans: &[super::Span]| -> Vec<String> {
+            spans.iter().map(|span| span.text.clone()).collect()
+        };
+        assert_eq!(texts(&before), ["a\x01", " "]);
+        assert_eq!(texts(&after), ["\r\n", "b"]);
+        // Only the selected run shows its newline, and it brings the escapes
+        // `paint` would write.
+        assert!(before[1].newline_shows && after[0].newline_shows);
+        assert!(!before[0].newline_shows && !after[1].newline_shows);
+        assert_eq!(
+            format!("{}x{}", after[0].prefix, after[0].suffix),
+            sel.paint("x").to_string()
+        );
+        assert_eq!(before[0].prefix, "");
+    }
+
+    #[test]
+    fn without_coloring_the_runs_bring_no_escapes_but_still_show_a_newline() {
+        let styled = StyledText {
+            buffer: vec![(Style::new().reverse(), "a\nb".into())],
+        };
+
+        let (before, after) = styled.render_buffer_around(3, false);
+
+        assert!(after.is_empty());
+        assert_eq!(before[0].prefix, "");
+        assert_eq!(before[0].suffix, "");
+        assert!(before[0].newline_shows);
+    }
+
     #[test]
     fn the_cell_survives_the_split_at_the_caret() {
         // The real path. Helix rests the caret at the *start* of the covered
@@ -533,13 +680,28 @@ mod test {
     #[test]
     fn a_trailing_carriage_return_is_not_a_terminator() {
         // The contrast with the case above: with no `\n` after it the `\r` is
-        // buffer content on the last piece, so it survives and gains no cell.
-        // Raw again, for the same reason.
+        // buffer content on the last piece, so it is shown and gains no cell.
+        // Shown as `^M`, not sent: a raw one would snap to column 0.
         let style = Style::new().on(Color::LightGray);
         let result =
             super::render_as_string(&(style, "bar\r".to_string()), &Style::new(), "::: ", None);
-        assert!(result.contains('\r'), "ate buffer content: {result:?}");
-        assert_eq!(strip_ansi(&result), "bar");
+        assert!(!result.contains('\r'), "leaked a CR: {result:?}");
+        assert_eq!(strip_ansi(&result), "bar^M");
+    }
+
+    #[test]
+    fn escape_sequences_in_the_buffer_are_shown_not_sent() {
+        // A pasted or completed line that erases itself and prints `ls` over
+        // the top would show one command and run another.
+        let buffer = "rm -rf ~ #\x1b[2K\x1b[Gls";
+        let result = super::render_as_string(
+            &(Style::new().fg(Color::Red), buffer.to_string()),
+            &Style::new(),
+            "::: ",
+            None,
+        );
+        assert_eq!(strip_ansi(&result), "rm -rf ~ #^[[2K^[[Gls");
+        assert!(!result.contains("\x1b[2K"), "sent an erase: {result:?}");
     }
 
     #[test]
@@ -599,5 +761,85 @@ mod test {
             .map(|p| super::render_as_string(p, &Style::new(), "> ", None))
             .collect();
         assert_eq!(strip_ansi(&rendered), "ab \n> cd");
+    }
+
+    mod continue_hint_lines {
+        use pretty_assertions::assert_eq;
+
+        use crate::painting::continue_hint_lines;
+        use crate::DefaultPrompt;
+
+        #[test]
+        fn each_hint_line_gets_the_indicator() {
+            let hint = continue_hint_lines(
+                "\n  foo: S,\n}".into(),
+                &DefaultPrompt::default(),
+                false,
+                None,
+                false,
+            );
+            assert_eq!(hint, "\n:::   foo: S,\n::: }");
+        }
+
+        #[test]
+        fn a_single_line_hint_is_left_alone() {
+            let hint = "\x1b[2mfoo\x1b[0m";
+            assert_eq!(
+                continue_hint_lines(hint.into(), &DefaultPrompt::default(), true, None, false),
+                hint
+            );
+        }
+
+        #[test]
+        fn the_indicator_takes_the_hint_style() {
+            let hint = continue_hint_lines(
+                "\x1b[2;37mab\ncd\x1b[0m".into(),
+                &DefaultPrompt::default(),
+                true,
+                None,
+                false,
+            );
+            assert_eq!(hint, "\x1b[2;37mab\n::: cd\x1b[0m");
+        }
+
+        /// A prompt whose multiline indicator carries its own SGR, as a nushell
+        /// user can configure.
+        struct StyledIndicator;
+
+        impl crate::Prompt for StyledIndicator {
+            fn render_prompt_left(&self) -> std::borrow::Cow<'_, str> {
+                "".into()
+            }
+            fn render_prompt_right(&self) -> std::borrow::Cow<'_, str> {
+                "".into()
+            }
+            fn render_prompt_indicator(
+                &self,
+                _: crate::PromptEditMode,
+            ) -> std::borrow::Cow<'_, str> {
+                "".into()
+            }
+            fn render_prompt_multiline_indicator(&self) -> std::borrow::Cow<'_, str> {
+                "\x1b[31m::: \x1b[0m".into()
+            }
+            fn render_prompt_history_search_indicator(
+                &self,
+                _: crate::PromptHistorySearch,
+            ) -> std::borrow::Cow<'_, str> {
+                "".into()
+            }
+        }
+
+        #[test]
+        fn a_styled_indicator_does_not_end_the_hint_style() {
+            let hint = continue_hint_lines(
+                "\x1b[2mab\ncd\x1b[0m".into(),
+                &StyledIndicator,
+                true,
+                None,
+                false,
+            );
+            assert_eq!(hint, "\x1b[2mab\n::: cd\x1b[0m");
+        }
     }
 }

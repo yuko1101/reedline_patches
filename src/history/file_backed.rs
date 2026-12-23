@@ -10,7 +10,6 @@ use std::{
     collections::VecDeque,
     fs::OpenOptions,
     io::{BufRead, BufReader, BufWriter, Seek, SeekFrom, Write},
-    ops::{Deref, DerefMut},
     path::PathBuf,
 };
 
@@ -18,12 +17,31 @@ use std::{
 pub const HISTORY_SIZE: usize = 1000;
 pub const NEWLINE_ESCAPE: &str = "<\\n>";
 
+/// The id of the entry at `index`: its position in the history, from 1 as
+/// sqlite counts.
+fn id_of(index: usize) -> HistoryItemId {
+    HistoryItemId::new(i64::try_from(index).map_or(i64::MAX, |index| index + 1))
+}
+
+/// The index of the entry `id` names, `None` for one below 1.
+fn index_of(id: HistoryItemId) -> Option<usize> {
+    usize::try_from(id.0.checked_sub(1)?).ok()
+}
+
 /// Stateful history that allows up/down-arrow browsing with an internal cursor.
 ///
 /// Can optionally be associated with a newline separated history file using the [`FileBackedHistory::with_file()`] constructor.
 /// Similar to bash's behavior without HISTTIMEFORMAT.
 /// (See <https://www.gnu.org/software/bash/manual/html_node/Bash-History-Facilities.html>)
 /// If the history is associated to a file all new changes within a given history capacity will be written to disk when History is dropped.
+/// Each write takes an exclusive lock on the file so concurrent sessions do not interleave.
+/// On a filesystem that cannot lock, such as NFS without a lock daemon, the write goes ahead unlocked.
+///
+/// An entry's id is its position in the history, from 1: with a file, its line among the
+/// newest `capacity` lines that were loaded. Once the history holds `capacity` entries the
+/// oldest one goes for each new one, and the ids of the rest move down by one, as the
+/// file's lines do once it is synced. A reader that opens the file afresh numbers it the
+/// same way.
 #[derive(Debug)]
 pub struct FileBackedHistory {
     capacity: usize,
@@ -37,24 +55,69 @@ impl Default for FileBackedHistory {
     /// Creates an in-memory [`History`] with a maximal capacity of [`HISTORY_SIZE`].
     ///
     /// To create a [`History`] that is synchronized with a file use [`FileBackedHistory::with_file()`]
-    ///
-    /// # Panics
-    ///
-    /// If `HISTORY_SIZE == usize::MAX`
     fn default() -> Self {
-        match Self::new(HISTORY_SIZE) {
-            Ok(history) => history,
-            Err(e) => panic!("{}", e),
-        }
+        Self::new(HISTORY_SIZE).expect("HISTORY_SIZE is a valid capacity")
     }
 }
 
-fn encode_entry(s: &str) -> String {
-    s.replace('\n', NEWLINE_ESCAPE)
+/// The length of the backslash run when `s` starts with `<`, one or more
+/// backslashes and `n>`, which is the shape of [`NEWLINE_ESCAPE`] and of its
+/// escaped forms.
+fn marker_backslashes(s: &str) -> Option<usize> {
+    let rest = s.strip_prefix('<')?;
+    let backslashes = rest.bytes().take_while(|b| *b == b'\\').count();
+    (backslashes > 0 && rest[backslashes..].starts_with("n>")).then_some(backslashes)
 }
 
+/// Appends `<`, `backslashes` backslashes and `n>`.
+fn push_marker(out: &mut String, backslashes: usize) {
+    out.push('<');
+    out.extend(std::iter::repeat_n('\\', backslashes));
+    out.push_str("n>");
+}
+
+/// Puts an entry on one line: a newline becomes [`NEWLINE_ESCAPE`], and text
+/// that already has that shape gains a backslash, so that a `<\n>` the user
+/// typed is not read back as a line break.
+fn encode_entry(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(c) = rest.chars().next() {
+        if c == '\n' {
+            out.push_str(NEWLINE_ESCAPE);
+            rest = &rest[1..];
+        } else if let Some(backslashes) = marker_backslashes(rest) {
+            push_marker(&mut out, backslashes + 1);
+            rest = &rest[backslashes + 3..];
+        } else {
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    out
+}
+
+/// Reverses [`encode_entry`]. A marker with one backslash is a newline, one
+/// with more loses a backslash. Files written before the escaping existed
+/// read the same, except for a literal `<\\n>`, which they could store and
+/// which now reads as `<\n>`.
 fn decode_entry(s: &str) -> String {
-    s.replace(NEWLINE_ESCAPE, "\n")
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(c) = rest.chars().next() {
+        if let Some(backslashes) = marker_backslashes(rest) {
+            if backslashes == 1 {
+                out.push('\n');
+            } else {
+                push_marker(&mut out, backslashes - 1);
+            }
+            rest = &rest[backslashes + 3..];
+        } else {
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    out
 }
 
 impl History for FileBackedHistory {
@@ -71,7 +134,7 @@ impl History for FileBackedHistory {
                     self.len_on_disk = self.len_on_disk.saturating_sub(1);
                 }
                 self.entries.push_back(entry.to_string());
-                Some(HistoryItemId::new((self.entries.len() - 1) as i64))
+                Some(id_of(self.entries.len() - 1))
             } else {
                 None
             };
@@ -81,8 +144,8 @@ impl History for FileBackedHistory {
     fn load(&self, id: HistoryItemId) -> Result<super::HistoryItem> {
         Ok(FileBackedHistory::construct_entry(
             Some(id),
-            self.entries
-                .get(id.0 as usize)
+            index_of(id)
+                .and_then(|index| self.entries.get(index))
                 .ok_or(ReedlineError(ReedlineErrorVariants::OtherHistoryError(
                     "Item does not exist",
                 )))?
@@ -117,9 +180,11 @@ impl History for FileBackedHistory {
                 },
             ));
         }
-        let (min_id, max_id) = {
-            let start = query.start_id.map(|e| e.0);
-            let end = query.end_id.map(|e| e.0);
+        // The exclusive id bounds as indices into `entries`, one below the
+        // ids. Signed: the index below the first entry is -1.
+        let (min_index, max_index) = {
+            let start = query.start_id.map(|e| e.0.saturating_sub(1));
+            let end = query.end_id.map(|e| e.0.saturating_sub(1));
             if let SearchDirection::Backward = query.direction {
                 (end, start)
             } else {
@@ -127,15 +192,15 @@ impl History for FileBackedHistory {
             }
         };
         // add one to make it inclusive
-        let min_id = min_id.map(|e| e + 1).unwrap_or(0);
+        let min_index = min_index.map_or(0, |e| e.saturating_add(1).max(0));
         // subtract one to make it inclusive
-        let max_id = max_id
-            .map(|e| e - 1)
+        let max_index = max_index
+            .map(|e| e.saturating_sub(1))
             .unwrap_or(self.entries.len() as i64 - 1);
-        if max_id < 0 || min_id > self.entries.len() as i64 - 1 {
+        if max_index < min_index || max_index < 0 || min_index > self.entries.len() as i64 - 1 {
             return Ok(vec![]);
         }
-        let intrinsic_limit = max_id - min_id + 1;
+        let intrinsic_limit = max_index - min_index + 1;
         let limit = if let Some(given_limit) = query.limit {
             std::cmp::min(intrinsic_limit, given_limit) as usize
         } else {
@@ -156,7 +221,7 @@ impl History for FileBackedHistory {
                 }
             }
             Some(FileBackedHistory::construct_entry(
-                Some(HistoryItemId::new(idx as i64)),
+                Some(id_of(idx)),
                 cmd.to_string(), // todo: this copy might be a perf bottleneck
             ))
         };
@@ -165,7 +230,7 @@ impl History for FileBackedHistory {
             .entries
             .iter()
             .enumerate()
-            .skip(min_id as usize)
+            .skip(min_index as usize)
             .take(intrinsic_limit as usize);
         if let SearchDirection::Backward = query.direction {
             Ok(iter.rev().filter_map(filter).take(limit).collect())
@@ -221,17 +286,25 @@ impl History for FileBackedHistory {
                 std::fs::create_dir_all(base_dir)?;
             }
 
-            let mut f_lock = fd_lock::RwLock::new(
-                OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .read(true)
-                    .truncate(false)
-                    .open(fname)?,
-            );
-            let mut writer_guard = f_lock.write()?;
+            let mut opts = OpenOptions::new();
+            opts.create(true).write(true).read(true).truncate(false);
+
+            let file = opts.open(fname)?;
+            // Any lock error falls through to an unlocked write (#502): a
+            // filesystem that cannot lock cannot keep sessions apart anyway.
+            cfg_select! {
+                target_os = "android" => {
+                    let mut f_lock = fd_lock::RwLock::new(&file);
+                    let _guard = f_lock.write().ok();
+                },
+                _ => {
+                    let _ = file.lock();
+                }
+            }
+
             let (mut foreign_entries, truncate) = {
-                let reader = BufReader::new(writer_guard.deref());
+                let reader = BufReader::new(&file);
+
                 let mut from_file = reader
                     .lines()
                     .map(|o| o.map(|i| decode_entry(&i)))
@@ -249,7 +322,8 @@ impl History for FileBackedHistory {
             };
 
             {
-                let mut writer = BufWriter::new(writer_guard.deref_mut());
+                let mut writer = BufWriter::new(&file);
+
                 if truncate {
                     writer.rewind()?;
 
@@ -267,8 +341,7 @@ impl History for FileBackedHistory {
                 writer.flush()?;
             }
             if truncate {
-                let file = writer_guard.deref_mut();
-                let file_len = file.stream_position()?;
+                let file_len = (&file).stream_position()?;
                 file.set_len(file_len)?;
             }
 
@@ -289,6 +362,7 @@ impl History for FileBackedHistory {
 impl FileBackedHistory {
     /// Creates a new in-memory history that remembers `n <= capacity` elements
     ///
+    /// A capacity of 0 remembers nothing, which disables history.
     pub fn new(capacity: usize) -> Result<Self> {
         if capacity == usize::MAX {
             return Err(ReedlineError(ReedlineErrorVariants::OtherHistoryError(
@@ -310,6 +384,8 @@ impl FileBackedHistory {
     /// History file format: commands separated by new lines.
     /// If file exists file will be read otherwise empty file will be created.
     ///
+    /// Loading trims the file to `capacity` entries, so a capacity of 0 empties an
+    /// existing file. To keep no history, use [`FileBackedHistory::new`] instead.
     ///
     /// **Side effects:** creates all nested directories to the file
     ///
@@ -320,6 +396,37 @@ impl FileBackedHistory {
         }
         hist.file = Some(file);
         hist.sync()?;
+        Ok(hist)
+    }
+
+    /// Loads a history file without ever writing to it.
+    ///
+    /// Use this when [`FileBackedHistory::with_file`] fails because the file cannot be
+    /// written, for example on a read-only or full filesystem. The returned history keeps
+    /// the newest `capacity` entries of the file in memory, takes new entries as usual,
+    /// and never writes them back: they are gone once the history is dropped.
+    ///
+    /// The history file is never modified, created, truncated or locked, and no other
+    /// file is written. This holds on a full filesystem as well.
+    ///
+    /// A missing file loads as an empty history.
+    pub fn with_file_read_only(capacity: usize, file: PathBuf) -> Result<Self> {
+        let mut hist = Self::new(capacity)?;
+        let file = match std::fs::File::open(file) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(hist),
+            Err(err) => return Err(err.into()),
+        };
+        for line in BufReader::new(file).lines() {
+            let line = line?;
+            if hist.entries.len() == capacity {
+                if capacity == 0 {
+                    break;
+                }
+                hist.entries.pop_front();
+            }
+            hist.entries.push_back(decode_entry(&line));
+        }
         Ok(hist)
     }
 
@@ -343,5 +450,169 @@ impl Drop for FileBackedHistory {
     /// On drop the content of the [`History`] will be written to the file if specified via [`FileBackedHistory::with_file()`].
     fn drop(&mut self) {
         let _res = self.sync();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pretty_assertions::assert_eq;
+    use rstest::rstest;
+
+    #[rstest]
+    #[case::plain("ls -la", "ls -la")]
+    #[case::newline("ls\n| length", r"ls<\n>| length")]
+    #[case::literal_marker(r"print 'lit<\n>eral'", r"print 'lit<\\n>eral'")]
+    #[case::escaped_marker(r"a<\\n>b", r"a<\\\n>b")]
+    #[case::marker_next_to_a_newline("<\\n>\n<\\n>", r"<\\n><\n><\\n>")]
+    #[case::backslash_before_a_newline("a<\\\nn>b", r"a<\<\n>n>b")]
+    #[case::unfinished_marker(r"a<\n b<\ c<n>", r"a<\n b<\ c<n>")]
+    #[case::non_ascii("é<\\n>ü\n", r"é<\\n>ü<\n>")]
+    fn entries_survive_the_file_encoding(#[case] entry: &str, #[case] on_disk: &str) {
+        assert_eq!(encode_entry(entry), on_disk);
+        assert_eq!(decode_entry(on_disk), entry);
+    }
+
+    /// Lines from before literal markers were escaped decode as they did.
+    #[rstest]
+    #[case(r"ls<\n>| length", "ls\n| length")]
+    #[case(r"<\n><\n>", "\n\n")]
+    #[case("echo <n> \\n <tag>", "echo <n> \\n <tag>")]
+    fn files_written_without_escaping_read_the_same(#[case] on_disk: &str, #[case] entry: &str) {
+        assert_eq!(decode_entry(on_disk), entry);
+    }
+
+    /// The report in #1314: the next session read the typed `<\n>` back as a
+    /// line break.
+    #[test]
+    fn a_typed_newline_marker_comes_back_from_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.txt");
+        let typed = r"print 'lit<\n>eral'";
+        let multiline = "print 'two\nlines'";
+
+        {
+            let mut history = FileBackedHistory::with_file(10, path.clone()).unwrap();
+            history
+                .save(FileBackedHistory::construct_entry(None, typed.into()))
+                .unwrap();
+            history
+                .save(FileBackedHistory::construct_entry(None, multiline.into()))
+                .unwrap();
+        }
+
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(on_disk.lines().count(), 2, "one line per entry");
+
+        let history = FileBackedHistory::with_file(10, path).unwrap();
+        assert_eq!(history.entries, [typed, multiline]);
+    }
+
+    fn save_lines(history: &mut FileBackedHistory, lines: &[&str]) {
+        for line in lines {
+            history
+                .save(FileBackedHistory::construct_entry(None, (*line).into()))
+                .unwrap();
+        }
+    }
+
+    /// The id and command line of each search result, in the order found.
+    fn listed(history: &FileBackedHistory, query: SearchQuery) -> Vec<(i64, String)> {
+        history
+            .search(query)
+            .unwrap()
+            .into_iter()
+            .map(|item| (item.id.expect("an entry has an id").0, item.command_line))
+            .collect()
+    }
+
+    fn all() -> SearchQuery {
+        SearchQuery::everything(SearchDirection::Forward, None)
+    }
+
+    /// Ids are positions from 1, as sqlite counts its rows, so `!n` names
+    /// the same entry with either backend.
+    #[test]
+    fn ids_are_line_numbers_from_one() {
+        let mut history = FileBackedHistory::default();
+        save_lines(&mut history, &["one", "two", "three"]);
+
+        assert_eq!(
+            listed(&history, all()),
+            [(1, "one".into()), (2, "two".into()), (3, "three".into())]
+        );
+        assert_eq!(
+            history.load(HistoryItemId::new(1)).unwrap().command_line,
+            "one"
+        );
+        assert!(history.load(HistoryItemId::new(0)).is_err());
+        assert!(history.load(HistoryItemId::new(4)).is_err());
+    }
+
+    /// `start_id` and `end_id` are ids as well, both exclusive.
+    #[test]
+    fn a_search_between_ids_counts_from_one() {
+        let mut history = FileBackedHistory::default();
+        save_lines(&mut history, &["one", "two", "three", "four"]);
+
+        let between = |direction, start_id: i64, end_id: i64| SearchQuery {
+            start_id: Some(HistoryItemId::new(start_id)),
+            end_id: Some(HistoryItemId::new(end_id)),
+            ..SearchQuery::everything(direction, None)
+        };
+        assert_eq!(
+            listed(&history, between(SearchDirection::Forward, 1, 4)),
+            [(2, "two".into()), (3, "three".into())]
+        );
+        assert_eq!(
+            listed(&history, between(SearchDirection::Backward, 4, 1)),
+            [(3, "three".into()), (2, "two".into())]
+        );
+    }
+
+    /// Bounds with no id between them find nothing, rather than every entry
+    /// past the start.
+    #[rstest]
+    #[case::the_same_id(SearchDirection::Forward, 2, 2)]
+    #[case::adjacent_ids(SearchDirection::Forward, 2, 3)]
+    #[case::the_end_before_the_start(SearchDirection::Forward, 3, 1)]
+    #[case::backward_the_same_id(SearchDirection::Backward, 2, 2)]
+    #[case::backward_the_end_after_the_start(SearchDirection::Backward, 1, 3)]
+    fn a_search_between_ids_with_none_between_finds_nothing(
+        #[case] direction: SearchDirection,
+        #[case] start_id: i64,
+        #[case] end_id: i64,
+    ) {
+        let mut history = FileBackedHistory::default();
+        save_lines(&mut history, &["one", "two", "three", "four"]);
+
+        let query = SearchQuery {
+            start_id: Some(HistoryItemId::new(start_id)),
+            end_id: Some(HistoryItemId::new(end_id)),
+            ..SearchQuery::everything(direction, None)
+        };
+        assert_eq!(listed(&history, query), []);
+    }
+
+    /// A full file drops its oldest line for each new one, and every id moves
+    /// down by one with it. A reader that opens the file afresh, as nushell's
+    /// `history` does to list it, numbers it the same way after a sync.
+    #[test]
+    fn ids_match_a_fresh_reader_of_a_full_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.txt");
+        let mut live = FileBackedHistory::with_file(3, path.clone()).unwrap();
+        for line in ["one", "two", "three", "four"] {
+            live.save(FileBackedHistory::construct_entry(None, line.into()))
+                .unwrap();
+            live.sync().unwrap();
+        }
+        let fresh = FileBackedHistory::with_file(3, path).unwrap();
+
+        assert_eq!(
+            listed(&live, all()),
+            [(1, "two".into()), (2, "three".into()), (3, "four".into())]
+        );
+        assert_eq!(listed(&live, all()), listed(&fresh, all()));
     }
 }

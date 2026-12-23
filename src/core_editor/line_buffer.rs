@@ -21,7 +21,7 @@ use {
 /// external-editor (`edit-command-line`) round-trip, and completer-supplied text
 /// can all introduce `\r` (e.g. a `\r\n` from a Windows editor). Line, word, and
 /// cursor logic therefore treats `\r`/`\r\n` as a terminator throughout (see
-/// [`core_editor::line`], [`word`], and the rest policies). Do not drop those
+/// the `line` and `word` modules and the rest policies). Do not drop those
 /// guards on the assumption that the buffer is CR-free.
 #[derive(Debug, PartialEq, Eq, Clone, Default)]
 pub struct LineBuffer {
@@ -161,6 +161,30 @@ impl LineBuffer {
         self.cursor = Cursor::point(self.insertion_point());
     }
 
+    /// The selected byte range, ascending, or `None` for a point cursor.
+    pub(crate) fn get_selection(&self) -> Option<(usize, usize)> {
+        // `None` exactly when the cursor is empty (head == anchor): with the
+        // collapsed `Cursor` storage, `selection_anchor()` is derived from
+        // `!is_empty()`, so an anchor on the head is simply no selection.
+        self.selection_anchor()?;
+        let cursor = self.cursor();
+
+        // Inclusivity is geometric (widened by put_cursor).
+        Some((cursor.start(), cursor.end().min(self.len())))
+    }
+
+    /// Deletes the selected text, if any, and leaves a point cursor where it was.
+    ///
+    /// Collapses with [`collapse_to_caret`](Self::collapse_to_caret), not
+    /// [`clear_selection`](Self::clear_selection): that one collapses to the
+    /// head, which under `Block` sits one grapheme past the visible position.
+    pub(crate) fn delete_selection(&mut self) {
+        if let Some((start, end)) = self.get_selection() {
+            self.clear_range_safe(start..end);
+            self.collapse_to_caret();
+        }
+    }
+
     /// Moves the cursor head to `pos`. If `select` is true, preserves any
     /// existing selection anchor (or plants one at the current head if none
     /// exists). If `select` is false, clears the selection.
@@ -194,6 +218,15 @@ impl LineBuffer {
     /// Zero-based index
     pub fn line(&self) -> usize {
         self.lines[..self.cursor.head()].matches('\n').count()
+    }
+
+    /// Calculates the grapheme index in the line the cursor head is on.
+    ///
+    /// Zero-based index
+    pub fn col(&self) -> usize {
+        self.lines[self.line_start_index()..self.cursor.head()]
+            .grapheme_indices(true)
+            .count()
     }
 
     /// Counts the number of lines in the buffer
@@ -366,9 +399,8 @@ impl LineBuffer {
     /// Inserts a newline character (`'\n'`) into the buffer at the current
     /// insertion point.
     ///
-    /// Only LF is inserted regardless of platform. The painting layer
-    /// (`coerce_crlf`) is responsible for converting LF to CRLF when
-    /// writing to the terminal in raw mode.
+    /// Only LF is inserted regardless of platform. The painter's writer
+    /// turns LF into CRLF as it writes to the terminal in raw mode.
     pub fn insert_newline(&mut self) {
         self.insert_char('\n');
     }
@@ -491,25 +523,43 @@ impl LineBuffer {
     }
 
     /// Range over the current line (the one the cursor head is on). See
-    /// [`line_range_at`](Self::line_range_at).
+    /// `line_range_at`.
     pub fn current_line_range(&self) -> Range<usize> {
         self.line_range_at(self.cursor.head())
     }
 
+    /// Replaces the whole word under the cursor with `change` of it and moves
+    /// the insertion point past it.
+    fn map_current_word(&mut self, change: impl FnOnce(&str) -> String) {
+        let change_range = self.current_word_range();
+        let changed = change(&self.get_buffer()[change_range.clone()]);
+        self.replace_range(change_range, &changed);
+        self.set_head(self.word_boundary(WordKind::Unicode, WordEdge::End, Direction::Forward));
+    }
+
     /// Uppercases the current word
     pub fn uppercase_word(&mut self) {
-        let change_range = self.current_word_range();
-        let uppercased = self.get_buffer()[change_range.clone()].to_uppercase();
-        self.replace_range(change_range, &uppercased);
-        self.set_head(self.word_boundary(WordKind::Unicode, WordEdge::End, Direction::Forward));
+        self.map_current_word(str::to_uppercase);
     }
 
     /// Lowercases the current word
     pub fn lowercase_word(&mut self) {
-        let change_range = self.current_word_range();
-        let uppercased = self.get_buffer()[change_range.clone()].to_lowercase();
-        self.replace_range(change_range, &uppercased);
-        self.set_head(self.word_boundary(WordKind::Unicode, WordEdge::End, Direction::Forward));
+        self.map_current_word(str::to_lowercase);
+    }
+
+    /// Capitalizes the current word: upper cases its first character and
+    /// lower cases the rest. Like [`Self::uppercase_word`] it acts on the
+    /// whole word under the cursor and moves the insertion point past it.
+    pub fn capitalize_word(&mut self) {
+        self.map_current_word(|word| {
+            let mut chars = word.chars();
+            match chars.next() {
+                Some(first) => {
+                    first.to_uppercase().collect::<String>() + &chars.as_str().to_lowercase()
+                }
+                None => String::new(),
+            }
+        });
     }
 
     /// Switches the ASCII case of the current char
@@ -804,8 +854,19 @@ impl LineBuffer {
     ///
     /// For symmetric characters (e.g. quotes), the search is restricted to the current line only.
     /// For asymmetric characters (e.g. brackets), the search spans the entire buffer.
+    #[cfg(test)]
     pub(crate) fn range_inside_current_pair(
         &self,
+        open_char: char,
+        close_char: char,
+    ) -> Option<Range<usize>> {
+        self.range_inside_pair_at(self.insertion_point(), open_char, close_char)
+    }
+
+    /// [`LineBuffer::range_inside_current_pair`] for a caret at `caret`.
+    pub(crate) fn range_inside_pair_at(
+        &self,
+        caret: usize,
         open_char: char,
         close_char: char,
     ) -> Option<Range<usize>> {
@@ -819,13 +880,17 @@ impl LineBuffer {
             )
         };
 
+        // From the caret, not the head: a block caret's head is the right
+        // edge of the grapheme it covers, and searching from there would take
+        // a pair opening just after the caret for one around it.
         // First try to find pair from current cursor position
-        find_range_between_pair_at_position(self.cursor.head()).or_else(|| {
-            // Second try, if cursor is positioned just before an opening character,
-            // treat it as being "inside" that pair and try from the next position
-            self.grapheme_right()
+        find_range_between_pair_at_position(caret).or_else(|| {
+            // Second try, if the caret is on an opening character, treat it as
+            // being "inside" that pair and try from the next position
+            let after = self.grapheme_right_index_from_pos(caret);
+            self.lines[caret..after]
                 .starts_with(open_char)
-                .then(|| find_range_between_pair_at_position(self.grapheme_right_index()))
+                .then(|| find_range_between_pair_at_position(after))
                 .flatten()
         })
     }
@@ -893,12 +958,23 @@ impl LineBuffer {
 
         let start_to_close_char = &self.lines[search_range.start..close_char_index_in_buffer];
 
-        Self::find_index_of_matching_pair(start_to_close_char, open_char, close_char, true).map(
-            |open_char_index_from_start| {
-                let open_char_index_in_buffer = search_range.start + open_char_index_from_start;
-                (open_char_index_in_buffer + open_char.len_utf8())..close_char_index_in_buffer
-            },
-        )
+        let open_char_index_in_buffer = search_range.start
+            + Self::find_index_of_matching_pair(start_to_close_char, open_char, close_char, true)?;
+
+        // A quote opens a string only after an even number of its kind on
+        // the line. Without this, the closing quote of one string and the
+        // opening quote of the next pass for a pair around what lies between.
+        if open_char == close_char
+            && self.lines[search_range.start..open_char_index_in_buffer]
+                .matches(open_char)
+                .count()
+                % 2
+                == 1
+        {
+            return None;
+        }
+
+        Some((open_char_index_in_buffer + open_char.len_utf8())..close_char_index_in_buffer)
     }
 
     /// Find the index of a pair character that matches the nesting depth at the
@@ -960,10 +1036,20 @@ impl LineBuffer {
         &self,
         matching_pair_group: &[(char, char)],
     ) -> Option<Range<usize>> {
+        self.range_inside_pair_in_group_at(self.insertion_point(), matching_pair_group)
+    }
+
+    /// [`LineBuffer::range_inside_current_pair_in_group`] for a caret at
+    /// `caret`.
+    pub(crate) fn range_inside_pair_in_group_at(
+        &self,
+        caret: usize,
+        matching_pair_group: &[(char, char)],
+    ) -> Option<Range<usize>> {
         matching_pair_group
             .iter()
             .filter_map(|(open_char, close_char)| {
-                self.range_inside_current_pair(*open_char, *close_char)
+                self.range_inside_pair_at(caret, *open_char, *close_char)
             })
             .min_by_key(|range| range.len())
     }
@@ -1230,6 +1316,32 @@ mod test {
         let mut line_buffer = buffer_with(input);
         line_buffer.set_insertion_point(in_location);
         line_buffer.uppercase_word();
+
+        let mut expected = buffer_with(output);
+        expected.set_insertion_point(out_location);
+
+        assert_eq!(expected, line_buffer);
+        line_buffer.assert_valid();
+    }
+
+    #[rstest]
+    #[case("This is a test", 13, "This is a Test", 14)]
+    #[case("This is a test", 10, "This is a Test", 14)]
+    #[case("", 0, "", 0)]
+    #[case("this", 0, "This", 4)]
+    #[case("this", 4, "This", 4)]
+    #[case("ALREADY", 0, "Already", 7)]
+    #[case("hELLO world", 0, "Hello world", 5)]
+    #[case("ärger", 0, "Ärger", 6)]
+    fn capitalize_word_works(
+        #[case] input: &str,
+        #[case] in_location: usize,
+        #[case] output: &str,
+        #[case] out_location: usize,
+    ) {
+        let mut line_buffer = buffer_with(input);
+        line_buffer.set_insertion_point(in_location);
+        line_buffer.capitalize_word();
 
         let mut expected = buffer_with(output);
         expected.set_insertion_point(out_location);
@@ -2159,5 +2271,29 @@ mod test {
         assert_eq!(result, expected);
         // Verify buffer remains valid after operations
         assert!(buf.is_valid());
+    }
+    // The head sits on opposite ends for the two directions, so this pins that
+    // the collapse lands on the start of the deleted range either way.
+    #[rstest]
+    #[case::forward("foo bar baz", Cursor::new(4, 7), "foo  baz", 4)]
+    #[case::backward("foo bar baz", Cursor::new(7, 4), "foo  baz", 4)]
+    #[case::forward_multibyte("aäöb", Cursor::new(1, 5), "ab", 1)]
+    #[case::backward_multibyte("aäöb", Cursor::new(5, 1), "ab", 1)]
+    #[case::to_buffer_end("foo bar", Cursor::new(4, 7), "foo ", 4)]
+    #[case::point_is_a_no_op("foo bar", Cursor::point(3), "foo bar", 3)]
+    fn delete_selection_collapses_to_range_start(
+        #[case] input: &str,
+        #[case] cursor: Cursor,
+        #[case] expected_buffer: &str,
+        #[case] expected_position: usize,
+    ) {
+        let mut line_buffer = buffer_with(input);
+        line_buffer.set_cursor(cursor);
+
+        line_buffer.delete_selection();
+
+        assert_eq!(line_buffer.get_buffer(), expected_buffer);
+        assert_eq!(line_buffer.cursor(), Cursor::point(expected_position));
+        line_buffer.assert_valid();
     }
 }

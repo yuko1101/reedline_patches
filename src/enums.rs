@@ -1,3 +1,10 @@
+// The derives on `EditCommand` (strum's `From` impls in particular) are sibling
+// items, so only a module-level allow reaches them while the deprecated
+// `MoveWordRightEnd` is still defined here.
+#![allow(deprecated)]
+
+use crate::core_editor::EditCommandStatus;
+use crate::PromptEditMode;
 use crossterm::event::{Event, KeyEvent, KeyEventKind};
 use serde::{Deserialize, Serialize};
 use strum::{EnumDiscriminants, EnumIter, EnumString, VariantArray};
@@ -26,12 +33,14 @@ impl From<crossterm::event::MouseButton> for MouseButton {
 
 /// Valid ways how `Reedline::read_line()` can return
 #[non_exhaustive]
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Signal {
     /// Entry succeeded with the provided content
     Success(String),
-    /// Entry was aborted with `Ctrl+C`
-    CtrlC, // Interrupt current editing
+    /// Entry was aborted with `Ctrl+C`.
+    /// Contains the buffer as it was, so the host can keep or show what was
+    /// typed. Reedline itself starts the next read with an empty buffer.
+    CtrlC(String),
     /// Abort with `Ctrl+D` signalling `EOF` or abort of a whole interactive session
     CtrlD, // End terminal session
 
@@ -57,6 +66,34 @@ pub enum TextObjectScope {
     Around,
 }
 
+/// Text object quote types
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub enum TextObjectQuote {
+    /// '
+    SingleQuote,
+    /// "
+    DoubleQuote,
+    /// \`
+    Tick,
+    /// ', ", \`
+    All,
+}
+
+/// Text object bracket types
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub enum TextObjectBracket {
+    /// (, )
+    Parenthesis,
+    /// \[, ]
+    SquareBracket,
+    /// {, }
+    CurlyBracket,
+    /// <, >
+    AngleBracket,
+    /// (, ), \[, ], {, }, <, >
+    All,
+}
+
 /// Type of text object to operate on
 #[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq)]
 pub enum TextObjectType {
@@ -64,19 +101,82 @@ pub enum TextObjectType {
     Word,
     /// WORD (delimited only by whitespace)
     BigWord,
-    /// (, ), \[, ], {, }
-    Brackets,
-    /// ", ', `
-    Quote,
+    /// Brackets pairs (`(`, `)`, `[`, `]`, `{`, `}`, `<`, `>`)
+    Brackets(TextObjectBracket),
+    /// Quotes pairs (`"`, `'`, `\``)
+    Quotes(TextObjectQuote),
+    /// Custom pair
+    Pair {
+        /// left character of the pair
+        left: char,
+        /// right character of the pair
+        right: char,
+    },
+    /// The innermost bracket or quote pair around the cursor, whichever kind
+    /// it is (helix's `m` object)
+    AnyPair,
+}
+
+impl TextObjectType {
+    /// Convert a character to its corresponding [`TextObjectType`](Self)
+    pub fn from_char(ch: char) -> Option<Self> {
+        match ch {
+            'w' => Some(Self::Word),
+            'W' => Some(Self::BigWord),
+            '(' | ')' => Some(Self::Brackets(TextObjectBracket::Parenthesis)),
+            '[' | ']' => Some(Self::Brackets(TextObjectBracket::SquareBracket)),
+            '{' | '}' => Some(Self::Brackets(TextObjectBracket::CurlyBracket)),
+            '<' | '>' => Some(Self::Brackets(TextObjectBracket::AngleBracket)),
+            '"' => Some(Self::Quotes(TextObjectQuote::DoubleQuote)),
+            '\'' => Some(Self::Quotes(TextObjectQuote::SingleQuote)),
+            '`' => Some(Self::Quotes(TextObjectQuote::Tick)),
+            _ if !ch.is_ascii_control() && ch.is_ascii() => Some(Self::Pair {
+                left: ch,
+                right: ch,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Whether the object is delimited by a pair of characters, known or
+    /// found in the buffer, as opposed to a word
+    pub(crate) fn is_pair(self) -> bool {
+        match self {
+            Self::Word | Self::BigWord => false,
+            Self::Brackets(_) | Self::Quotes(_) | Self::Pair { .. } | Self::AnyPair => true,
+        }
+    }
+
+    /// Returns the pair of character if any is associated
+    pub fn to_chars(self) -> Option<(char, char)> {
+        match self {
+            Self::Word
+            | Self::BigWord
+            | Self::Brackets(TextObjectBracket::All)
+            | Self::Quotes(TextObjectQuote::All)
+            | Self::AnyPair => None,
+            Self::Brackets(TextObjectBracket::Parenthesis) => Some(('(', ')')),
+            Self::Brackets(TextObjectBracket::SquareBracket) => Some(('[', ']')),
+            Self::Brackets(TextObjectBracket::CurlyBracket) => Some(('{', '}')),
+            Self::Brackets(TextObjectBracket::AngleBracket) => Some(('<', '>')),
+            Self::Quotes(TextObjectQuote::SingleQuote) => Some(('\'', '\'')),
+            Self::Quotes(TextObjectQuote::DoubleQuote) => Some(('"', '"')),
+            Self::Quotes(TextObjectQuote::Tick) => Some(('`', '`')),
+            Self::Pair { left, right } => Some((left, right)),
+        }
+    }
 }
 
 /// Text objects that can be operated on with vim-style commands
 #[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[serde(default)]
 pub struct TextObject {
     /// Whether to include surrounding context
     pub scope: TextObjectScope,
     /// The type of text object
     pub object_type: TextObjectType,
+    /// check the next text object if no text object found around the cursor
+    pub check_next: bool,
 }
 
 impl Default for TextObject {
@@ -84,6 +184,7 @@ impl Default for TextObject {
         Self {
             scope: TextObjectScope::Inner,
             object_type: TextObjectType::Word,
+            check_next: true,
         }
     }
 }
@@ -206,6 +307,10 @@ pub enum MotionTarget {
     /// A byte position, clamped into the buffer — measured from the buffer
     /// start, not a displacement from the cursor.
     Position(usize),
+    /// The bracket that pairs with the one under the cursor, counting nesting
+    /// (helix `mm`). Off a bracket, or on one without its partner, the motion
+    /// stays put.
+    MatchingBracket,
 }
 
 impl MotionTarget {
@@ -243,8 +348,15 @@ impl MotionTarget {
             // cursor, so callers resolve first and compare after.
             MotionTarget::Position(_) => None,
             MotionTarget::LineStartNonBlank => None,
+            MotionTarget::MatchingBracket => None,
         }
     }
+}
+
+/// What [`EditCommand::PasteAtSelectionEdge`] did before it could be told not
+/// to select the pasted text.
+fn select_pasted_default() -> bool {
+    true
 }
 
 /// Editing actions which can be mapped to key bindings.
@@ -341,6 +453,13 @@ pub enum EditCommand {
     },
 
     /// Move one word to the right, stop at end of word
+    ///
+    /// The same move as [`EditCommand::MoveWordRight`], which lands where the
+    /// active caret shows a word's end.
+    #[deprecated(
+        since = "0.53.0",
+        note = "use `EditCommand::MoveWordRight`, the same move"
+    )]
     MoveWordRightEnd {
         /// Select the text between the current cursor position and destination
         select: bool,
@@ -394,6 +513,9 @@ pub enum EditCommand {
     /// Select up to a [`MotionTarget`]: drop a fresh anchor at the caret, then
     /// move the head to the target, so the selection covers the span just traveled.
     Select(MotionTarget),
+
+    /// Select a [`TextObject`]
+    SelectTextObject(TextObject),
 
     /// Cut like [`EditCommand::Cut`], except that a `LineWise` span keeps its
     /// line terminators: only the lines' *content* is consumed, so one blank
@@ -551,16 +673,29 @@ pub enum EditCommand {
     /// Paste the cut buffer in front of the insertion point (Emacs, vi `P`)
     PasteCutBufferBefore,
 
-    /// Paste the cut buffer in front of the insertion point (vi `p`)
+    /// Paste the cut buffer after the insertion point (vi `p`)
     PasteCutBufferAfter,
 
-    /// Paste the cut buffer at the selection edge in the given `direction` and
-    /// select the pasted text (helix `p`/`P`). Selecting the result means the
-    /// command cannot simply be issued twice for a count, so it carries `count`
-    /// explicitly.
+    /// Paste the cut buffer at the selection edge in the given `direction`
+    /// (helix `p`/`P`). Selecting the result means the command cannot simply
+    /// be issued twice for a count, so it carries `count` explicitly.
     PasteAtSelectionEdge {
         /// Whether to paste on the forward or backward edge of the selection
         direction: Direction,
+        /// Number of times the cut buffer content is placed
+        count: usize,
+        /// Whether the pasted text becomes the selection, as in helix normal
+        /// mode. Otherwise the selection stays on the text it covered, as in
+        /// helix select mode. A command serialised before the field existed
+        /// reads as `true`, which is what the paste did then.
+        #[serde(default = "select_pasted_default")]
+        select_pasted: bool,
+    },
+
+    /// Replace the selection with `count` copies of the cut buffer and select
+    /// the result (helix `R`). Does nothing without a selection or with an
+    /// empty cut buffer.
+    ReplaceSelection {
         /// Number of times the cut buffer content is placed
         count: usize,
     },
@@ -570,6 +705,10 @@ pub enum EditCommand {
 
     /// Lower case the current word
     LowercaseWord,
+
+    /// Capitalize the current word: upper case its first character and lower
+    /// case the rest
+    CapitalizeWord,
 
     /// Capitalize the current character
     CapitalizeChar,
@@ -753,47 +892,105 @@ pub enum EditCommand {
     #[cfg(feature = "system_clipboard")]
     PasteSystem,
 
-    /// Delete text between matching characters atomically
-    CutInsidePair {
-        /// Left character of the pair
-        left: char,
-        /// Right character of the pair (usually matching bracket)
-        right: char,
+    /// Run the wrapped edit command against the system clipboard in place of
+    /// the cut buffer (vi `"+`/`"*`, helix `Space`).
+    ///
+    /// A command that pastes reads the system clipboard, taking `\r\n` and a
+    /// lone `\r` as `\n`. A command that cuts
+    /// or copies fills the system clipboard and the cut buffer alike, which is
+    /// vim's rule that the unnamed register follows whichever register was
+    /// written. Any other command runs unchanged.
+    #[cfg(feature = "system_clipboard")]
+    OnSystemClipboard(Box<EditCommand>),
+
+    /// Run the wrapped edit command `count` times as one cut (a vi count).
+    ///
+    /// The text the runs cut is gathered into a single cut buffer entry, in
+    /// the order it had in the line, where the same commands run one by one
+    /// leave only the last piece. A command that copies keeps its last copy,
+    /// and a paste reads the same cut buffer on every run.
+    Repeat {
+        /// How often to run the command
+        count: usize,
+        /// The command to run
+        command: Box<EditCommand>,
     },
-    /// Yank text between matching characters atomically
-    CopyInsidePair {
-        /// Left character of the pair
-        left: char,
-        /// Right character of the pair (usually matching bracket)
-        right: char,
-    },
-    /// Delete text around matching characters atomically (including the pair characters)
-    CutAroundPair {
-        /// Left character of the pair
-        left: char,
-        /// Right character of the pair (usually matching bracket)
-        right: char,
-    },
-    /// Yank text around matching characters atomically (including the pair characters)
-    CopyAroundPair {
-        /// Left character of the pair
-        left: char,
-        /// Right character of the pair (usually matching bracket)
-        right: char,
-    },
+
     /// Cut the specified text object
     CutTextObject {
         /// The text object to operate on
         text_object: TextObject,
     },
+
     /// Copy the specified text object
     CopyTextObject {
         /// The text object to operate on
         text_object: TextObject,
     },
+    /// Add the specified text object around the selection
+    AddTextObject {
+        /// The text object to operate on
+        text_object: TextObjectType,
+    },
+    /// Remove the nearest specified text object around the cursor head
+    RemoveTextObject {
+        /// The text object to operate on
+        text_object: TextObjectType,
+    },
+    /// Replace the nearest specified text object around the cursor head
+    ReplaceTextObject {
+        /// The old text object to replace
+        old: TextObjectType,
+        /// The new text object to replace with
+        new: TextObjectType,
+    },
 }
 
 impl EditCommand {
+    /// Whether the command pastes from the cut buffer.
+    ///
+    /// [`OnSystemClipboard`](EditCommand::OnSystemClipboard) hands these the
+    /// system clipboard to read. A paste command missing here would run
+    /// against an empty buffer instead and paste nothing. The same goes for
+    /// [`Repeat`](EditCommand::Repeat), which reads through to its command.
+    pub(crate) fn reads_cut_buffer(&self) -> bool {
+        match self {
+            EditCommand::Repeat { command, .. } => command.reads_cut_buffer(),
+            _ => matches!(
+                self,
+                EditCommand::Paste
+                    | EditCommand::PasteCutBufferBefore
+                    | EditCommand::PasteCutBufferAfter
+                    | EditCommand::PasteAtSelectionEdge { .. }
+                    | EditCommand::ReplaceSelection { .. }
+            ),
+        }
+    }
+
+    /// Whether the command cuts text that lies before the cursor.
+    ///
+    /// Each run of such a command under [`Repeat`](EditCommand::Repeat)
+    /// reaches further back, thus its piece goes in front of the earlier
+    /// ones.
+    pub(crate) fn cuts_backward(&self) -> bool {
+        match self {
+            EditCommand::Cut { target, .. } | EditCommand::Change { target, .. } => {
+                target.direction() == Some(Direction::Backward)
+            }
+            _ => matches!(
+                self,
+                EditCommand::CutCharLeft
+                    | EditCommand::CutWordLeft
+                    | EditCommand::CutBigWordLeft
+                    | EditCommand::CutFromStart
+                    | EditCommand::CutFromLineStart
+                    | EditCommand::CutFromLineNonBlankStart
+                    | EditCommand::CutLeftUntil(_)
+                    | EditCommand::CutLeftBefore(_)
+            ),
+        }
+    }
+
     /// Determine if a certain operation should be undoable
     /// or if the operations should be coalesced for undoing
     pub fn edit_type(&self) -> EditType {
@@ -865,6 +1062,7 @@ impl EditCommand {
             | EditCommand::PasteCutBufferAfter
             | EditCommand::UppercaseWord
             | EditCommand::LowercaseWord
+            | EditCommand::CapitalizeWord
             | EditCommand::SwitchcaseChar
             | EditCommand::CapitalizeChar
             | EditCommand::SwapWords
@@ -878,13 +1076,15 @@ impl EditCommand {
             | EditCommand::UppercaseSelection
             | EditCommand::SwitchcaseSelection
             | EditCommand::Paste
-            | EditCommand::CutInsidePair { .. }
-            | EditCommand::CutAroundPair { .. }
             | EditCommand::CutTextObject { .. }
-            | EditCommand::PasteAtSelectionEdge { .. } => EditType::EditText,
+            | EditCommand::PasteAtSelectionEdge { .. }
+            | EditCommand::ReplaceSelection { .. } => EditType::EditText,
 
             #[cfg(feature = "system_clipboard")] // Sadly cfg attributes in patterns don't work
             EditCommand::CutSelectionSystem | EditCommand::PasteSystem => EditType::EditText,
+            #[cfg(feature = "system_clipboard")]
+            EditCommand::OnSystemClipboard(command) => command.edit_type(),
+            EditCommand::Repeat { command, .. } => command.edit_type(),
 
             EditCommand::Undo | EditCommand::Redo => EditType::UndoRedo,
 
@@ -911,9 +1111,11 @@ impl EditCommand {
             | EditCommand::CopyRightBefore(_)
             | EditCommand::CopyLeftUntil(_)
             | EditCommand::CopyLeftBefore(_)
-            | EditCommand::CopyInsidePair { .. }
-            | EditCommand::CopyAroundPair { .. }
             | EditCommand::CopyTextObject { .. } => EditType::NoOp,
+
+            EditCommand::AddTextObject { .. }
+            | EditCommand::RemoveTextObject { .. }
+            | EditCommand::ReplaceTextObject { .. } => EditType::EditText,
 
             // The six MotionTarget verbs. `Move`/`Extend` carry the old `select`
             // bool in the verb itself (Extend must be `select: true` so the editor
@@ -922,7 +1124,9 @@ impl EditCommand {
             EditCommand::Move(_) => EditType::MoveCursor { select: false },
             EditCommand::Extend(_) => EditType::MoveCursor { select: true },
             EditCommand::CollapseSelection(_) => EditType::MoveCursor { select: false },
-            EditCommand::Select(_) => EditType::MoveCursor { select: true },
+            EditCommand::Select(_) | EditCommand::SelectTextObject(_) => {
+                EditType::MoveCursor { select: true }
+            }
             EditCommand::Cut { .. } => EditType::EditText,
             EditCommand::Copy { .. } => EditType::NoOp,
             EditCommand::Change { .. } => EditType::EditText,
@@ -1095,6 +1299,15 @@ pub enum ReedlineEvent {
     /// Navigate to the next historic buffer
     NextHistory,
 
+    /// Jump to the oldest historic buffer, the oldest one matching the prefix
+    /// when the navigation searches by prefix. Inapplicable when already there
+    /// or when nothing matches.
+    FirstHistory,
+
+    /// Leave the history for the buffer that was being edited before the
+    /// navigation started. Inapplicable when not navigating the history.
+    LeaveHistory,
+
     /// Search the history for a string
     SearchHistory,
 
@@ -1116,6 +1329,16 @@ pub enum ReedlineEvent {
     /// the next event, and `Multiple` can follow it with an edit, e.g. a space that
     /// accepts the completion and keeps typing.
     MenuAccept,
+
+    /// Close the active menu without leaving the edit mode, as `Esc` does in vi
+    /// insert mode on top of switching to normal mode (zsh's `send-break`).
+    ///
+    /// When the menu put text in the line, a common prefix spliced in as it
+    /// opened, and the line is still as the menu left it, the line goes back to
+    /// what it was before the menu opened. Text typed while the menu was open
+    /// is kept. Inapplicable when no menu is active, so `UntilFound` falls
+    /// through to the next event.
+    MenuCancel,
 
     /// Next element in the menu
     MenuNext,
@@ -1152,29 +1375,54 @@ pub enum ReedlineEvent {
     /// Open text editor
     OpenEditor,
 
-    /// Switch the vi state machine to a named mode (vi mode only).
+    /// Switch the line editor to the named edit mode.
     ///
-    /// Accepts `normal`, `insert` or `visual`, matched case-insensitively. Any
-    /// other name leaves the mode alone and reports the event inapplicable. On
-    /// its own that is a keybinding that does nothing; inside an
-    /// [`UntilFound`](ReedlineEvent::UntilFound) it hands the key to the next
-    /// event in the list instead.
-    ViChangeMode(String),
-
-    /// Switch the helix state machine to a named mode (helix mode only).
+    /// The target names both the machine and the state to land in, so
+    /// `SwitchMode(PromptEditMode::Helix(PromptHelixMode::Normal))` reaches
+    /// helix normal from anywhere: from another helix state, from vi, or from
+    /// emacs. The engine offers the target to the active machine first and
+    /// then to every machine registered with
+    /// [`Reedline::with_additional_edit_mode`](crate::Reedline::with_additional_edit_mode);
+    /// the first to accept it becomes active. A host-defined machine is reached
+    /// through the name it reports as [`PromptEditMode::Custom`].
     ///
-    /// Accepts `normal`, `insert` or `select`, matched case-insensitively. Any
-    /// other name leaves the mode alone and reports the event inapplicable. On
-    /// its own that is a keybinding that does nothing; inside an
-    /// [`UntilFound`](ReedlineEvent::UntilFound) it hands the key to the next
-    /// event in the list instead.
-    HelixChangeMode(String),
+    /// A target no machine accepts leaves everything alone and reports the
+    /// event inapplicable. On its own that is a keybinding that does nothing;
+    /// inside an [`UntilFound`](ReedlineEvent::UntilFound) it hands the key to
+    /// the next event in the list instead. A target naming the mode already
+    /// active is declined the same way, so a binding built as
+    /// `UntilFound([SwitchMode(A), SwitchMode(B)])` toggles between the two.
+    SwitchMode(PromptEditMode),
 }
 
+/// What handling a [`ReedlineEvent`] came to.
+///
+/// The engine reports it for every event it runs, and an [`EditMode`](crate::EditMode)
+/// answers with it from
+/// [`handle_mode_specific_event`](crate::EditMode::handle_mode_specific_event).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EventStatus {
+    /// The event did something. Inside an
+    /// [`UntilFound`](ReedlineEvent::UntilFound) this stops the search.
     Handled,
+    /// The event had nothing to do and changed no state, so an
+    /// [`UntilFound`](ReedlineEvent::UntilFound) moves on to the next event.
     Inapplicable,
+    /// The event ends the current [`read_line`](crate::Reedline::read_line),
+    /// which returns the carried [`Signal`].
     Exits(Signal),
+}
+
+/// An edit that applied is a handled event, and one that had nothing to do
+/// is an inapplicable one, so a binding can fall through it.
+impl From<EditCommandStatus> for EventStatus {
+    fn from(status: EditCommandStatus) -> Self {
+        match status {
+            EditCommandStatus::Applied => EventStatus::Handled,
+            EditCommandStatus::Inapplicable => EventStatus::Inapplicable,
+        }
+    }
 }
 
 /// A wrapper for [crossterm::event::Event].
@@ -1212,5 +1460,29 @@ impl TryFrom<Event> for ReedlineRawEvent {
 impl From<ReedlineRawEvent> for Event {
     fn from(event: ReedlineRawEvent) -> Self {
         event.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Direction;
+
+    /// A host may keep bindings serialised. One written before
+    /// `select_pasted` existed must still read, and mean what it did.
+    #[test]
+    fn a_paste_serialised_without_select_pasted_still_selects_the_text() {
+        let command: EditCommand =
+            serde_json::from_str(r#"{"PasteAtSelectionEdge":{"direction":"Forward","count":2}}"#)
+                .unwrap();
+
+        assert_eq!(
+            command,
+            EditCommand::PasteAtSelectionEdge {
+                direction: Direction::Forward,
+                count: 2,
+                select_pasted: true,
+            }
+        );
     }
 }

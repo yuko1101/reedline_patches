@@ -1,7 +1,7 @@
 //! Collection of common functions that can be used to create menus
 use std::borrow::Cow;
 use std::ops::Range;
-use unicase::UniCase;
+use std::sync::Arc;
 
 use nu_ansi_term::{ansi::RESET, Style};
 use unicode_segmentation::UnicodeSegmentation;
@@ -9,8 +9,9 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::{
     menu::{InputMode, MenuSettings, OutputMode},
-    painting::Painter,
-    CompletionOrigin, CompletionResult, Editor, Partial, Suggestion, Suggestions, UndoBehavior,
+    painting::{escape_control, escape_control_keep_sgr, sgr_len, Painter},
+    CompletionOrigin, CompletionResult, Editor, Partial, Span, Suggestion, Suggestions,
+    UndoBehavior,
 };
 
 /// Appended to whatever `truncate_with_ansi` keeps, so callers must allow at
@@ -110,7 +111,9 @@ pub fn parse_selection_char(buffer: &str, marker: char) -> ParseResult<'_> {
                     };
                 }
                 Some(&x) if x.is_ascii_digit() || x == '-' => {
-                    let mut count: usize = 0;
+                    // `None` once the number no longer fits: no entry has
+                    // it, and a wrapped one would name another.
+                    let mut count: Option<usize> = Some(0);
                     let mut size: usize = marker.len_utf8();
                     let action = if x == '-' {
                         size += 1;
@@ -122,13 +125,14 @@ pub fn parse_selection_char(buffer: &str, marker: char) -> ParseResult<'_> {
                     while let Some(&c) = input.peek() {
                         if let Some(c) = c.to_digit(10) {
                             let _ = input.next();
-                            count *= 10;
-                            count += c as usize;
+                            count = count
+                                .and_then(|count| count.checked_mul(10))
+                                .and_then(|count| count.checked_add(c as usize));
                             size += 1;
                         } else {
                             return ParseResult {
                                 remainder: &buffer[0..index],
-                                index: Some(count),
+                                index: count,
                                 marker: Some(&buffer[index..index + size]),
                                 action,
                                 prefix: None,
@@ -137,7 +141,7 @@ pub fn parse_selection_char(buffer: &str, marker: char) -> ParseResult<'_> {
                     }
                     return ParseResult {
                         remainder: &buffer[0..index],
-                        index: Some(count),
+                        index: count,
                         marker: Some(&buffer[index..index + size]),
                         action,
                         prefix: None,
@@ -269,13 +273,14 @@ pub fn floor_char_boundary(s: &str, index: usize) -> usize {
     }
 }
 
-/// Number of lines available for the menu body
+/// Number of lines available for the menu body once the painter has scrolled
+/// to make room for it
 pub(crate) fn available_lines(painter: &Painter, min_rows: u16, max_lines: u16) -> u16 {
-    let lines = painter.remaining_lines_real().min(max_lines);
+    let lines = painter.remaining_lines_after_scroll().min(max_lines);
     if lines == 0 {
         // Handle the case where a prompt uses the entire screen.
         // Drawing the menu has priority over the drawing the prompt.
-        painter.remaining_lines().min(min_rows)
+        painter.kept_menu_rows(min_rows)
     } else {
         lines
     }
@@ -283,6 +288,11 @@ pub(crate) fn available_lines(painter: &Painter, min_rows: u16, max_lines: u16) 
 
 /// Scroll a fixed window so the selected row stays inside
 pub(crate) fn scroll_offset(selected: u16, current: u16, window: u16) -> u16 {
+    scroll_offset_usize(selected.into(), current.into(), window.into()).min(u16::MAX.into()) as u16
+}
+
+/// The same viewport calculation for menus whose choices outnumber terminal coordinates.
+pub(crate) fn scroll_offset_usize(selected: usize, current: usize, window: usize) -> usize {
     if selected <= current {
         // Selection is above the visible area, scroll up
         selected
@@ -377,6 +387,18 @@ impl CompletionPhase {
     }
 }
 
+/// What [`CompletionDisplay::apply_common_prefix`] did to the line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CommonPrefix {
+    /// Nothing was inserted: the choices are stale, or share nothing more.
+    Unchanged,
+    /// A prefix was inserted, and the choices no longer fit the line: the
+    /// menu has to ask the completer again.
+    Inserted,
+    /// A prefix was inserted, and the choices were moved onto it.
+    Retained,
+}
+
 /// A menu's suggestions, tied to the buffer they were computed against.
 /// Spans are validated before reaching the buffer.
 #[derive(Default)]
@@ -393,6 +415,8 @@ pub struct CompletionDisplay {
     partial: Option<Partial>,
     /// Buffer/cursor for span validation
     computed_for: CompletionOrigin,
+    /// The current spans were extended over an automatically inserted prefix.
+    retained_prefix: bool,
 }
 
 impl CompletionDisplay {
@@ -428,6 +452,7 @@ impl CompletionDisplay {
         base_ranges: &[Range<usize>],
         computed_for: CompletionOrigin,
     ) -> Self {
+        let values = escape_suggestions(values);
         let display_widths: Vec<usize> = values
             .iter()
             .map(|suggestion| strip_ansi_escapes::strip_str(suggestion.display_value()).width())
@@ -456,6 +481,7 @@ impl CompletionDisplay {
             longest_suggestion,
             partial,
             computed_for,
+            retained_prefix: false,
         }
     }
 
@@ -478,49 +504,173 @@ impl CompletionDisplay {
     }
 
     /// Apply partial completion (completer-supplied or derived). No-op and returns false when stale or unchanged.
+    ///
+    /// The built-in menus go through `apply_common_prefix`, which also keeps
+    /// the choices over the inserted prefix. This stays for menus outside
+    /// reedline, which can build a display through [`Self::from_result`].
     pub fn common_prefix(&self, editor: &mut Editor) -> bool {
+        self.partial_for(editor)
+            .is_some_and(|partial| apply_partial(&partial, editor))
+    }
+
+    fn partial_for(&self, editor: &Editor) -> Option<Cow<'_, Partial>> {
         if !self.is_current(editor) {
-            return false;
+            return None;
         }
         match &self.partial {
-            Some(partial) => apply_partial(partial, editor),
-            None => match derive_common_prefix(editor.get_buffer(), &self.values) {
-                Some(partial) => apply_partial(&partial, editor),
-                None => false,
-            },
+            Some(partial) => Some(Cow::Borrowed(partial)),
+            None => derive_common_prefix(editor.get_buffer(), &self.values).map(Cow::Owned),
         }
+    }
+
+    /// Apply partial completion as [`Self::common_prefix`] does, and keep the
+    /// existing choices when all of them extend one replacement span.
+    ///
+    /// Asking the completer again after inserting a prefix such as "a " would
+    /// complete the next argument instead. A choice may be the prefix itself,
+    /// and may be the only one: it is still what the line was completed from.
+    pub(super) fn apply_common_prefix(&mut self, editor: &mut Editor, fresh: bool) -> CommonPrefix {
+        let Some(partial) = self.partial_for(editor) else {
+            return CommonPrefix::Unchanged;
+        };
+        let can_retain = fresh
+            && !self.values.is_empty()
+            && partial.span.end == editor.insertion_point()
+            && editor
+                .get_buffer()
+                .get(partial.span.start..partial.span.end)
+                .is_some_and(|base| {
+                    base == self.shortest_base_string && partial.insert.len() > base.len()
+                })
+            && self.values.iter().all(|value| {
+                value.span == partial.span && value.value.starts_with(&partial.insert)
+            });
+        if !apply_partial(&partial, editor) {
+            return CommonPrefix::Unchanged;
+        }
+        if !can_retain {
+            return CommonPrefix::Inserted;
+        }
+        let span = Span::new(partial.span.start, editor.insertion_point());
+        self.shortest_base_string = partial.into_owned().insert;
+        for value in Arc::make_mut(&mut self.values) {
+            value.span = span;
+        }
+        self.computed_for = CompletionOrigin::new(editor.get_buffer(), editor.insertion_point());
+        self.partial = None;
+        self.retained_prefix = true;
+        CommonPrefix::Retained
+    }
+
+    /// The editor is still at the prefix we inserted, so menu navigation keeps these choices.
+    pub(super) fn retains_prefix_for(&self, editor: &Editor) -> bool {
+        self.retained_prefix && self.is_current(editor)
     }
 }
 
-/// Longest common prefix across suggestions sharing a span
-fn derive_common_prefix(line: &str, suggestions: &[Suggestion]) -> Option<Partial> {
-    let span = suggestions.first()?.span;
-    let mut values = suggestions
-        .iter()
-        .filter(|s| s.span == span)
-        .map(|s| s.value.as_str());
+/// Escapes the control characters in what a menu shows of each suggestion,
+/// keeping the SGR styling of a `display_override`, description and extra
+/// (see [`escape_control_keep_sgr`]).
+///
+/// `value` is never touched: it is what accepting inserts, and the buffer
+/// renders it escaped. Escaping shifts the characters `match_indices` points
+/// at, so a rewritten entry drops them and its highlighting falls back to
+/// finding the typed text. A clean list keeps its `Arc`.
+pub(crate) fn escape_suggestions(values: Suggestions) -> Suggestions {
+    let mut escaped: Option<Vec<Suggestion>> = None;
+    for (i, suggestion) in values.iter().enumerate() {
+        if let Some(shown) = escape_suggestion(suggestion) {
+            escaped.get_or_insert_with(|| values.to_vec())[i] = shown;
+        }
+    }
+    escaped.map_or(values, Into::into)
+}
 
-    let mut insert = values.next()?.to_string();
-    for value in values {
+/// `suggestion` with its shown fields escaped, if any of them needed it.
+fn escape_suggestion(suggestion: &Suggestion) -> Option<Suggestion> {
+    fn changed(text: Cow<str>) -> Option<String> {
+        match text {
+            Cow::Owned(text) => Some(text),
+            Cow::Borrowed(_) => None,
+        }
+    }
+    fn escaped(text: &str) -> Option<String> {
+        changed(escape_control_keep_sgr(text))
+    }
+
+    // Only a `display_override` is styled by the completer. Shown bare, `value`
+    // is data, so its SGR is escaped too.
+    let shown = match &suggestion.display_override {
+        Some(display) => escaped(display),
+        None => changed(escape_control(&suggestion.value)),
+    };
+
+    let mut out: Option<Suggestion> = None;
+    if let Some(shown) = shown {
+        let out = out.get_or_insert_with(|| suggestion.clone());
+        out.display_override = Some(shown);
+        out.match_indices = None;
+    }
+    if let Some(description) = suggestion.description.as_deref().and_then(escaped) {
+        out.get_or_insert_with(|| suggestion.clone()).description = Some(description);
+    }
+    if let Some(extra) = &suggestion.extra {
+        let shown: Vec<Cow<str>> = extra.iter().map(|e| escape_control_keep_sgr(e)).collect();
+        if shown.iter().any(|e| matches!(e, Cow::Owned(_))) {
+            out.get_or_insert_with(|| suggestion.clone()).extra =
+                Some(shown.into_iter().map(Cow::into_owned).collect());
+        }
+    }
+    out
+}
+
+/// Longest common prefix of what the suggestions would leave on the line.
+///
+/// Suggestions can replace different spans, such as `README.md` for `re` and
+/// `foo rebase` for `foo re`. Each one is read as the text it leaves between the
+/// earliest span start and the latest span end, so the prefix keeps only what every
+/// suggestion agrees on: here `foo `, which doesn't extend `foo re`.
+fn derive_common_prefix(line: &str, suggestions: &[Suggestion]) -> Option<Partial> {
+    // Snapped to char boundaries, so slicing `line` with them can't panic
+    let bounds = |span: Span| {
+        let end = floor_char_boundary(line, span.end);
+        (floor_char_boundary(line, span.start).min(end), end)
+    };
+    let (start, end) = suggestions
+        .iter()
+        .map(|s| bounds(s.span))
+        .reduce(|(start, end), (s_start, s_end)| (start.min(s_start), end.max(s_end)))?;
+    // Lazy `char` iterators, so only the first outcome is allocated
+    let mut outcomes = suggestions.iter().map(|s| {
+        let (s_start, s_end) = bounds(s.span);
+        line[start..s_start]
+            .chars()
+            .chain(s.value.chars())
+            .chain(line[s_end..end].chars())
+    });
+
+    let mut insert: String = outcomes.next()?.collect();
+    for mut outcome in outcomes {
         let shared = insert
             .char_indices()
-            .zip(value.chars())
-            .find_map(|((i, a), b)| (a != b).then_some(i))
-            .unwrap_or(insert.len().min(value.len()));
+            .find_map(|(i, a)| (outcome.next() != Some(a)).then_some(i))
+            .unwrap_or(insert.len());
         insert.truncate(shared);
     }
 
-    let end = floor_char_boundary(line, span.end);
-    let start = floor_char_boundary(line, span.start).min(end);
-    let entered = line.get(start..end)?;
+    let entered = &line[start..end];
 
     // Ensure prefix extends (not overwrites) user input
     let extends = !insert.is_empty()
         && insert != entered
-        && UniCase::new(insert.as_str())
-            .to_folded_case()
-            .contains(&UniCase::new(entered).to_folded_case());
-    extends.then_some(Partial { span, insert })
+        && insert
+            .as_str()
+            .to_lowercase()
+            .contains(&entered.to_lowercase());
+    extends.then_some(Partial {
+        span: Span::new(start, end),
+        insert,
+    })
 }
 
 /// Apply partial to buffer. No-op if buffer already matches
@@ -616,35 +766,19 @@ fn parse_ansi<'a>(s: &'a str) -> Vec<AnsiSegment<'a>> {
     let mut segments = Vec::new();
 
     let find_escape_end = |sgr_args_start: usize| {
+        let csi_start = sgr_args_start - ANSI_SGR_START.len();
+        // `sgr_len` decides what counts as SGR, so the escaping that keeps
+        // these sequences and the parsing here cannot disagree.
+        let escape_end = csi_start + sgr_len(&s[csi_start..])?;
         let mut escape_start = sgr_args_start;
         let mut contains_reset = false;
         // Whether all digits of the current argument have been 0 so far (this
         // is true for empty arguments too). A 0 (or empty argument) represents
         // the reset attribute.
         let mut all_zeroes = true;
-        for (i, c) in s[sgr_args_start..].char_indices() {
+        for (i, c) in s[sgr_args_start..escape_end - 1].char_indices() {
             match c {
-                'm' => {
-                    let csi_start = sgr_args_start - ANSI_SGR_START.len();
-                    let escape_end = sgr_args_start + i + 1;
-                    if all_zeroes {
-                        return Some(AnsiEscape {
-                            csi_start,
-                            escape_start: None,
-                            escape_end,
-                            had_reset: true,
-                        });
-                    } else {
-                        return Some(AnsiEscape {
-                            csi_start,
-                            escape_start: Some(escape_start),
-                            escape_end,
-                            had_reset: contains_reset,
-                        });
-                    }
-                }
                 '0' => {}
-                '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => all_zeroes = false,
                 ';' => {
                     if all_zeroes {
                         contains_reset = true;
@@ -652,11 +786,25 @@ fn parse_ansi<'a>(s: &'a str) -> Vec<AnsiSegment<'a>> {
                     }
                     all_zeroes = true;
                 }
-                _ => return None,
+                // `1` to `9`: `sgr_len` let nothing else through.
+                _ => all_zeroes = false,
             }
         }
-        // No ending "m" to terminate SGR sequence
-        None
+        Some(if all_zeroes {
+            AnsiEscape {
+                csi_start,
+                escape_start: None,
+                escape_end,
+                had_reset: true,
+            }
+        } else {
+            AnsiEscape {
+                csi_start,
+                escape_start: Some(escape_start),
+                escape_end,
+                had_reset: contains_reset,
+            }
+        })
     };
 
     let find_escape = |mut search_start: usize| {
@@ -801,7 +949,8 @@ pub fn style_suggestion(
 }
 
 /// If `match_indices` is given, then returns that. Otherwise, tries to find `typed_text`
-/// inside `value`, then returns the indices for that substring.
+/// inside `value`, then returns the indices of the original graphemes that overlap
+/// that case-insensitive substring match.
 pub fn get_match_indices<'a>(
     value: &str,
     match_indices: &'a Option<Vec<usize>>,
@@ -810,12 +959,36 @@ pub fn get_match_indices<'a>(
     if let Some(inds) = match_indices {
         Cow::Borrowed(inds)
     } else {
-        let Some(match_pos) = value.to_lowercase().find(&typed_text.to_lowercase()) else {
-            // Don't highlight anything if no match
+        let typed_text = typed_text.to_lowercase();
+        if typed_text.is_empty() {
+            return Cow::Owned(vec![]);
+        }
+        let Some(match_start) = value.to_lowercase().find(&typed_text) else {
+            // Don't highlight anything if no match.
             return Cow::Owned(vec![]);
         };
-        let match_len = typed_text.graphemes(true).count();
-        Cow::Owned((match_pos..match_pos + match_len).collect())
+        let match_end = match_start + typed_text.len();
+        let mut folded_end = 0;
+        let mut indices = Vec::new();
+        // Search offsets are bytes in the lowercased string, but the menu styles
+        // graphemes in the original string. Lowercasing can change byte lengths
+        // (for example, İ becomes i plus a combining dot), so map overlapping
+        // lowercased byte ranges back to the original graphemes.
+        for (index, grapheme) in value.graphemes(true).enumerate() {
+            let folded_start = folded_end;
+            folded_end += grapheme
+                .chars()
+                .flat_map(char::to_lowercase)
+                .map(char::len_utf8)
+                .sum::<usize>();
+            if folded_start >= match_end {
+                break;
+            }
+            if folded_end > match_start {
+                indices.push(index);
+            }
+        }
+        Cow::Owned(indices)
     }
 }
 
@@ -950,9 +1123,104 @@ pub(crate) fn truncate_with_ansi(s: &str, max_width: usize) -> Cow<'_, str> {
 mod tests {
     use super::*;
     use crate::PromptHelixMode;
-    use crate::{EditCommand, LineBuffer, PromptEditMode, PromptViMode, Span};
+    use crate::{
+        Completer, DefaultCompleter, EditCommand, LineBuffer, PromptEditMode, PromptViMode,
+    };
     use nu_ansi_term::Color;
     use rstest::rstest;
+
+    #[test]
+    fn suggestions_show_escape_sequences_but_keep_their_value() {
+        let poisoned = Suggestion {
+            value: "foo\x1b[2Kbar".into(),
+            description: Some("\x1b]52;c;aGk=\x07".into()),
+            extra: Some(vec!["\x1b[Gx".into()]),
+            match_indices: Some(vec![0, 1, 2]),
+            ..Default::default()
+        };
+        // nushell styles `display_override` with SGR; that has to survive.
+        let styled = Suggestion {
+            value: "sirlancelot".into(),
+            display_override: Some("sir\x1b[1mlancelot".into()),
+            match_indices: Some(vec![0]),
+            ..Default::default()
+        };
+        // A bare `value` is data, a file name or a history entry: its SGR could
+        // hide part of the entry, so it is shown escaped like any other control.
+        let concealed = Suggestion {
+            value: "\x1b[8mevil\x1b[0mfoo".into(),
+            ..Default::default()
+        };
+        let values: Suggestions = vec![poisoned.clone(), styled.clone(), concealed.clone()].into();
+
+        let escaped = escape_suggestions(values);
+
+        assert_eq!(escaped[0].value, poisoned.value);
+        assert_eq!(escaped[0].display_value(), "foo^[[2Kbar");
+        assert_eq!(escaped[0].description.as_deref(), Some("^[]52;c;aGk=^G"));
+        assert_eq!(escaped[0].extra, Some(vec!["^[[Gx".to_string()]));
+        assert_eq!(escaped[0].match_indices, None);
+        assert_eq!(escaped[1], styled);
+        assert_eq!(escaped[2].value, concealed.value);
+        assert_eq!(escaped[2].display_value(), "^[[8mevil^[[0mfoo");
+    }
+
+    #[test]
+    fn clean_suggestions_keep_their_allocation() {
+        let values: Suggestions = vec![Suggestion {
+            value: "plain".into(),
+            ..Default::default()
+        }]
+        .into();
+        let escaped = escape_suggestions(values.clone());
+        assert!(std::sync::Arc::ptr_eq(&values, &escaped));
+    }
+
+    #[rstest]
+    #[case::ascii("foobar", "ob", vec![2, 3])]
+    #[case::accented_prefix("numéro.txt", "ro", vec![4, 5])]
+    #[case::cjk_prefix("\u{65e5}\u{672c}\u{8a9e}.txt", "txt", vec![4, 5, 6])]
+    #[case::emoji_prefix("\u{1f469}\u{200d}\u{1f4bb}report", "re", vec![1, 2])]
+    #[case::combining_prefix("e\u{301}report", "re", vec![1, 2])]
+    #[case::combining_match("e\u{301}report", "\u{301}", vec![0])]
+    #[case::crlf_prefix("a\r\nb", "b", vec![2])]
+    #[case::lowercase_expansion_prefix("İx", "x", vec![1])]
+    #[case::lowercase_expansion_match("İx", "i", vec![0])]
+    #[case::lowercase_expansion_suffix("İx", "\u{307}x", vec![0, 1])]
+    #[case::lowercase_contraction("Kx", "X", vec![1])]
+    #[case::contextual_lowercase("ΟΣ", "ς", vec![1])]
+    #[case::multi_grapheme("aé\u{4e2d}b", "É\u{4e2d}", vec![1, 2])]
+    #[case::no_match("numéro", "z", vec![])]
+    #[case::empty_query("numéro", "", vec![])]
+    #[case::empty_value("", "a", vec![])]
+    fn fallback_match_indices_are_original_graphemes(
+        #[case] value: &str,
+        #[case] typed: &str,
+        #[case] expected: Vec<usize>,
+    ) {
+        assert_eq!(*get_match_indices(value, &None, typed), expected);
+    }
+
+    #[test]
+    fn fallback_highlighting_underlines_the_matching_graphemes() {
+        let indices = get_match_indices("numéro.txt", &None, "ro");
+        let rendered = style_suggestion(
+            "numéro.txt",
+            &indices,
+            &Style::new(),
+            &Style::new().underline(),
+            None,
+        );
+        assert_eq!(rendered, "\x1b[0mnumé\x1b[0m\x1b[4mro\x1b[0m.txt");
+    }
+
+    #[test]
+    fn provided_match_indices_are_borrowed_unchanged() {
+        let provided = Some(vec![1, 3]);
+        let result = get_match_indices("numéro", &provided, "not a substring");
+        assert!(matches!(result, Cow::Borrowed(_)));
+        assert_eq!(*result, vec![1, 3]);
+    }
 
     /// A caret cursor rests on the last grapheme of the word, so completion must
     /// count that grapheme as part of the word instead of stranding it after the
@@ -1143,6 +1411,20 @@ mod tests {
         assert!(matches!(res.action, ParseAction::BackwardSearch));
     }
 
+    // A number past `usize` has no index, rather than one wrapped around to
+    // a small number that names something else.
+    #[rstest]
+    #[case::ending_the_input("!99999999999999999999", "!99999999999999999999")]
+    #[case::before_more_text("!18446744073709551617 x", "!18446744073709551617")]
+    #[case::counting_back("!-99999999999999999999", "!-99999999999999999999")]
+    fn parse_number_too_large_has_no_index(#[case] input: &str, #[case] marker: &str) {
+        let res = parse_selection_char(input, '!');
+
+        assert_eq!(res.remainder, "");
+        assert_eq!(res.index, None);
+        assert_eq!(res.marker, Some(marker));
+    }
+
     #[rstest]
     #[case::inserted_word("this is a new string", "this is a string", 10, "new ")]
     #[case::appended("this is a new string", "this is", 7, " a new string")]
@@ -1196,30 +1478,187 @@ mod tests {
         }
     }
 
+    /// Editor holding `line`, with the cursor at its end
+    fn editor_with(line: &str) -> Editor {
+        let mut editor = Editor::default();
+        editor.set_buffer(line.to_string(), UndoBehavior::CreateUndoPoint);
+        editor
+    }
+
+    /// Fresh display for `values`, without a completer-supplied partial
+    fn display_for(editor: &Editor, values: Vec<Suggestion>) -> CompletionDisplay {
+        CompletionDisplay::from_result(CompletionResult::fresh(values), &[], editor)
+            .expect("a fresh result always has a display")
+    }
+
+    /// Suggestions of `value` over `range` each
+    fn suggestions(values: &[(&str, Range<usize>)]) -> Vec<Suggestion> {
+        values
+            .iter()
+            .map(|(value, range)| Suggestion {
+                value: value.to_string(),
+                span: Span::new(range.start, range.end),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    /// Whether Tab inserted a common prefix, as the menus apply it to fresh
+    /// results
+    fn applied(display: &mut CompletionDisplay, editor: &mut Editor) -> bool {
+        display.apply_common_prefix(editor, true) != CommonPrefix::Unchanged
+    }
+
+    /// Values that all extend one span ending at the cursor stay the choices
+    /// over the prefix they share, the one equal to the prefix and a lone one
+    /// alike, and their spans move onto it. Provisional results are asked
+    /// for again instead.
+    #[rstest]
+    #[case::two_values(&["a b", "a c"], "foo a ")]
+    #[case::one_is_the_prefix(&["a b", "a b c"], "foo a b")]
+    #[case::a_lone_value(&["a b"], "foo a b")]
+    fn a_common_prefix_keeps_the_choices_that_extend_it(
+        #[case] values: &[&str],
+        #[case] expected: &str,
+        #[values(true, false)] fresh: bool,
+    ) {
+        let mut editor = editor_with("foo ");
+        let values = values
+            .iter()
+            .map(|value| (*value, 4..4))
+            .collect::<Vec<_>>();
+        let mut display = display_for(&editor, suggestions(&values));
+
+        let outcome = display.apply_common_prefix(&mut editor, fresh);
+
+        assert_eq!(editor.get_buffer(), expected);
+        if !fresh {
+            assert_eq!(outcome, CommonPrefix::Inserted);
+            assert!(!display.retains_prefix_for(&editor));
+            return;
+        }
+        assert_eq!(outcome, CommonPrefix::Retained);
+        assert!(display.retains_prefix_for(&editor));
+        let last = values.len() - 1;
+        display.accept(last, &mut editor, None);
+        assert_eq!(editor.get_buffer(), format!("foo {}", values[last].0));
+    }
+
+    /// A prefix the values do not all extend from the cursor is inserted,
+    /// and the menu has to ask for new choices: when their spans differ, and
+    /// when the cursor stands before the end of their span.
+    #[rstest]
+    #[case::spans_differ("x ab", 4, &[("abc1", 2..4), ("x abc2", 0..4)], "x abc")]
+    #[case::cursor_before_the_span_end("ab cd", 1, &[("abx1", 0..2), ("abx2", 0..2)], "abx cd")]
+    fn a_common_prefix_the_choices_cannot_keep_asks_again(
+        #[case] line: &str,
+        #[case] cursor: usize,
+        #[case] values: &[(&str, Range<usize>)],
+        #[case] expected: &str,
+    ) {
+        let mut editor = editor_with(line);
+        editor.line_buffer_mut().set_insertion_point(cursor);
+        let mut display = display_for(&editor, suggestions(values));
+
+        assert_eq!(
+            display.apply_common_prefix(&mut editor, true),
+            CommonPrefix::Inserted
+        );
+        assert_eq!(editor.get_buffer(), expected);
+        assert!(!display.retains_prefix_for(&editor));
+    }
+
+    /// Tab on `line` with suggestions that replace different spans: only text that
+    /// every suggestion would leave on the line is inserted.
+    #[rstest]
+    // nushell `foo re`: a file replaces `re`, subcommands replace `foo re`
+    #[case::file_first(
+        "foo re",
+        &[("README.md", 4..6), ("foo rebase", 0..6), ("foo rebuild", 0..6)],
+        "foo re"
+    )]
+    #[case::subcommands_first(
+        "foo re",
+        &[("foo rebase", 0..6), ("foo rebuild", 0..6), ("README.md", 4..6)],
+        "foo re"
+    )]
+    #[case::spans_agree_in_part("foo re", &[("rebase", 4..6), ("foo rebuild", 0..6)], "foo reb")]
+    #[case::spans_agree("x ab", &[("abc1", 2..4), ("abc2", 2..4), ("x abc3", 0..4)], "x abc")]
+    // `abcb` (`a` replaced, `b` kept) and `abcd` share `abc`
+    #[case::ends_differ("ab", &[("abc", 0..1), ("abcd", 0..2)], "abc")]
+    fn common_prefix_keeps_what_every_span_agrees_on(
+        #[case] line: &str,
+        #[case] values: &[(&str, Range<usize>)],
+        #[case] expected: &str,
+    ) {
+        let mut editor = editor_with(line);
+        let values = values
+            .iter()
+            .map(|(value, range)| Suggestion {
+                value: value.to_string(),
+                span: Span::new(range.start, range.end),
+                ..Default::default()
+            })
+            .collect();
+        let mut display = display_for(&editor, values);
+
+        assert_eq!(applied(&mut display, &mut editor), line != expected);
+        assert_eq!(editor.get_buffer(), expected);
+    }
+
+    /// Mirrors demo example: `DefaultCompleter` suggests entries for the last word
+    /// (replacing `th` or `he`) and for the whole line (replacing all of it).
+    #[rstest]
+    // `this is the reedline crate` over `th` would repeat `this is `
+    #[case::disagree("this is th", "this is th")]
+    // `hello world` for the last word, `hello word` for the line
+    #[case::agree_in_part(
+        "hello another very large option for hello w",
+        "hello another very large option for hello wor"
+    )]
+    #[case::agree(
+        "hello another very large option for he",
+        "hello another very large option for hello "
+    )]
+    fn common_prefix_over_default_completer_word_groups(
+        #[case] line: &str,
+        #[case] expected: &str,
+    ) {
+        let mut completer = DefaultCompleter::new_with_wordlen(
+            vec![
+                "test".into(),
+                "hello world".into(),
+                "hello another very large option for hello word that will force one column".into(),
+                "this is the reedline crate".into(),
+            ],
+            2,
+        );
+        let mut editor = editor_with(line);
+        let mut display =
+            CompletionDisplay::from_result(completer.complete(line, line.len()), &[], &editor)
+                .expect("a fresh result always has a display");
+
+        assert_eq!(applied(&mut display, &mut editor), line != expected);
+        assert_eq!(editor.get_buffer(), expected);
+    }
+
     /// Verifies fallback to built-in derivation without completer-supplied Partial
     #[test]
     fn common_prefix_falls_back_to_derivation_without_a_completer_supplied_partial() {
-        let mut editor = Editor::default();
-        editor.set_buffer("ab".to_string(), UndoBehavior::CreateUndoPoint);
+        let mut editor = editor_with("ab");
 
         // Mirrors demo example: "ab" + Tab -> longest prefix "abaaa"
-        let values: Suggestions = ["abaaacas", "abaaac", "abaaaxyc", "abaaarabc"]
+        let values = ["abaaacas", "abaaac", "abaaaxyc", "abaaarabc"]
             .into_iter()
             .map(|value| Suggestion {
                 value: value.to_string(),
                 span: Span::new(0, 2),
                 ..Default::default()
             })
-            .collect::<Vec<_>>()
-            .into();
-        let display = CompletionDisplay::new(
-            values,
-            None,
-            &[],
-            CompletionOrigin::new(editor.get_buffer(), editor.insertion_point()),
-        );
+            .collect();
+        let mut display = display_for(&editor, values);
 
-        assert!(display.common_prefix(&mut editor));
+        assert!(applied(&mut display, &mut editor));
         assert_eq!(editor.get_buffer(), "abaaa");
     }
 

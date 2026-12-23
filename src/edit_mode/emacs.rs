@@ -6,7 +6,7 @@ use crate::{
         },
         parse_non_key_event, EditMode,
     },
-    enums::{EditCommand, ReedlineEvent, ReedlineRawEvent},
+    enums::{EditCommand, EventStatus, ReedlineEvent, ReedlineRawEvent},
     PromptEditMode,
 };
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
@@ -42,8 +42,12 @@ pub fn default_emacs_keybindings() -> Keybindings {
             ReedlineEvent::Right,
         ]),
     );
-    // Undo/Redo
-    kb.add_binding(KM::CONTROL, KC::Char('g'), edit_bind(EC::Redo));
+    // Undo/Redo. `Ctrl+G` closes an open menu first, as zsh's `send-break`.
+    kb.add_binding(
+        KM::CONTROL,
+        KC::Char('g'),
+        ReedlineEvent::UntilFound(vec![ReedlineEvent::MenuCancel, edit_bind(EC::Redo)]),
+    );
     kb.add_binding(KM::CONTROL, KC::Char('z'), edit_bind(EC::Undo));
     // Cutting
     kb.add_binding(
@@ -89,6 +93,14 @@ pub fn default_emacs_keybindings() -> Keybindings {
     // Edits
     kb.add_binding(KM::ALT, KC::Delete, edit_bind(EC::DeleteWord));
     kb.add_binding(KM::ALT, KC::Backspace, edit_bind(EC::BackspaceWord));
+    // A terminal whose Backspace sends BS (0x08) sends `ESC BS` for
+    // Alt+Backspace, which decodes as Ctrl+Alt+h. Unbound it would be
+    // inserted as an AltGr `h`.
+    kb.add_binding(
+        KM::CONTROL | KM::ALT,
+        KC::Char('h'),
+        edit_bind(EC::BackspaceWord),
+    );
     kb.add_binding(
         KM::ALT,
         KC::Char('m'),
@@ -97,7 +109,7 @@ pub fn default_emacs_keybindings() -> Keybindings {
     // Case changes
     kb.add_binding(KM::ALT, KC::Char('u'), edit_bind(EC::UppercaseWord));
     kb.add_binding(KM::ALT, KC::Char('l'), edit_bind(EC::LowercaseWord));
-    kb.add_binding(KM::ALT, KC::Char('c'), edit_bind(EC::CapitalizeChar));
+    kb.add_binding(KM::ALT, KC::Char('c'), edit_bind(EC::CapitalizeWord));
 
     kb
 }
@@ -171,6 +183,14 @@ impl EditMode for Emacs {
     fn edit_mode(&self) -> PromptEditMode {
         PromptEditMode::Emacs
     }
+
+    fn handle_mode_specific_event(&mut self, event: ReedlineEvent) -> EventStatus {
+        // One state, so the only switch emacs accepts is into itself.
+        match event {
+            ReedlineEvent::SwitchMode(PromptEditMode::Emacs) => EventStatus::Handled,
+            _ => EventStatus::Inapplicable,
+        }
+    }
 }
 
 impl Emacs {
@@ -186,6 +206,21 @@ mod test {
     use pretty_assertions::assert_eq;
 
     #[test]
+    fn switch_mode_event_accepts_only_emacs() {
+        let mut emacs = Emacs::default();
+        assert!(matches!(
+            emacs.handle_mode_specific_event(ReedlineEvent::SwitchMode(PromptEditMode::Emacs)),
+            EventStatus::Handled
+        ));
+        assert!(matches!(
+            emacs.handle_mode_specific_event(ReedlineEvent::SwitchMode(PromptEditMode::Vi(
+                crate::PromptViMode::Normal
+            ))),
+            EventStatus::Inapplicable
+        ));
+    }
+
+    #[test]
     fn ctrl_l_leads_to_clear_screen_event() {
         let mut emacs = Emacs::default();
         let ctrl_l = ReedlineRawEvent::try_from(Event::Key(KeyEvent::new(
@@ -196,6 +231,40 @@ mod test {
         let result = emacs.parse_event(ctrl_l);
 
         assert_eq!(result, ReedlineEvent::ClearScreen);
+    }
+
+    #[test]
+    fn alt_c_capitalizes_the_word() {
+        let mut emacs = Emacs::default();
+        let alt_c = ReedlineRawEvent::try_from(Event::Key(KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::ALT,
+        )))
+        .unwrap();
+        let result = emacs.parse_event(alt_c);
+
+        assert_eq!(
+            result,
+            ReedlineEvent::Edit(vec![EditCommand::CapitalizeWord])
+        );
+    }
+
+    /// `ESC BS`, what cool-retro-term sends for Alt+Backspace, arrives as
+    /// Ctrl+Alt+h.
+    #[test]
+    fn alt_backspace_sent_as_esc_bs_deletes_the_word() {
+        let mut emacs = Emacs::default();
+        let esc_bs = ReedlineRawEvent::try_from(Event::Key(KeyEvent::new(
+            KeyCode::Char('h'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        )))
+        .unwrap();
+        let result = emacs.parse_event(esc_bs);
+
+        assert_eq!(
+            result,
+            ReedlineEvent::Edit(vec![EditCommand::BackspaceWord])
+        );
     }
 
     #[test]
